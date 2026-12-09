@@ -10,6 +10,11 @@ mod custody;
 mod custody_test_support;
 mod host;
 mod ipc;
+// E5a has no daemon consumer until the separately reviewed E5b.
+#[allow(dead_code)]
+mod observation;
+#[allow(dead_code, unsafe_code)]
+mod observation_native;
 #[allow(unsafe_code)]
 mod platform;
 
