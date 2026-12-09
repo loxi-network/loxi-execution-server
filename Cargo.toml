@@ -1,0 +1,12 @@
+[package]
+name = "loxi-execution-server"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+
+[dependencies]
+loxi-core = { git = "https://github.com/loxi-network/loxi-core.git", rev = "9313bd761f96da1b609326ef77dedbc1bc24bbb5" }
+libc = "=0.2.191"
+getrandom = "=0.2.17"
+subtle = "=2.6.1"
+fs2 = "=0.4.3"
