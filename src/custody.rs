@@ -291,6 +291,11 @@ impl Policy {
         }
     }
     pub fn bootstrap(s: &mut UnixStream, until: Instant) -> io::Result<(bool, Self)> {
+        let parsed = Self::bootstrap_prefix(s, until)?;
+        ipc::expect_eof(s, until)?;
+        Ok(parsed)
+    }
+    pub fn bootstrap_prefix(s: &mut UnixStream, until: Instant) -> io::Result<(bool, Self)> {
         // mode + exact immutable policy, including expected provisioning/store IDs.
         let mut fixed = [0; 74];
         ipc::read_exact(s, &mut fixed, until)?;
@@ -306,7 +311,6 @@ impl Policy {
         let mut buf = fixed[1..].to_vec();
         buf.resize(73 + 49 * count, 0);
         ipc::read_exact(s, &mut buf[73..], until)?;
-        ipc::expect_eof(s, until)?;
         let mut r = Reader(&buf);
         let policy = Self::read(&mut r)?;
         r.done()?;
@@ -583,6 +587,18 @@ impl Store {
     }
     pub fn policy(&self) -> &Policy {
         &self.policy
+    }
+    // Read-only under the same authority gate as Store::check.
+    pub(crate) fn inventory_binding(&self) -> ([u8; 32], u64, u8) {
+        (
+            digest(&self.manifest),
+            self.state.revision,
+            match &self.state.intent {
+                None => 1,
+                Some(i) if i.quarantined => 3,
+                Some(_) => 2,
+            },
+        )
     }
     pub fn revoked(&self, idx: usize) -> bool {
         self.state.revoked & (1 << idx) != 0

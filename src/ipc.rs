@@ -6,6 +6,7 @@ use std::{
 
 pub const VERSION: u16 = 1;
 pub const CUSTODY_VERSION: u16 = 2;
+pub const INVENTORY_VERSION: u16 = 3;
 pub const HEADER: usize = 2 + 1 + 8 + 16;
 pub const MAX_FRAME: usize = HEADER + loxi_core::MAX_FRAME_BYTES;
 pub const AUTH: u8 = 1;
@@ -17,6 +18,7 @@ pub const REVOKE: u8 = 6;
 pub const SHUTDOWN: u8 = 7;
 pub const CUSTODY_INTENT: u8 = 8;
 pub const CUSTODY_STATUS: u8 = 9;
+pub const INVENTORY_READ: u8 = 10;
 pub const ZERO: [u8; 16] = [0; 16];
 pub const DEADLINE: Duration = Duration::from_secs(3);
 

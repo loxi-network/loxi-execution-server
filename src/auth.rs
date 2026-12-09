@@ -19,6 +19,7 @@ pub struct Authority {
     apps: BTreeMap<Id, App>,
     pub stopping: bool,
     pub store: Option<Store>,
+    pub inventory: Option<crate::inventory::Overlay>,
 }
 
 pub fn random<const N: usize>() -> io::Result<[u8; N]> {
@@ -58,6 +59,7 @@ impl Authority {
             apps,
             stopping: false,
             store: None,
+            inventory: None,
         })
     }
 
@@ -75,11 +77,14 @@ impl Authority {
             apps,
             stopping: false,
             store: Some(store),
+            inventory: None,
         })
     }
 
     pub fn version(&self) -> u16 {
-        if self.store.is_some() {
+        if self.inventory.is_some() {
+            ipc::INVENTORY_VERSION
+        } else if self.store.is_some() {
             ipc::CUSTODY_VERSION
         } else {
             ipc::VERSION

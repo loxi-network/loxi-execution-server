@@ -1,6 +1,6 @@
 use crate::{
     auth::{self, Authority, Id},
-    custody,
+    custody, inventory,
     ipc::{self, Code, Frame},
     platform,
 };
@@ -332,7 +332,11 @@ fn operation(a: &mut Authority, app: &Id, f: &Frame) -> Code {
     }
 }
 
-fn serve(mut stream: UnixStream, authority: Arc<Mutex<Authority>>) -> io::Result<()> {
+fn serve(
+    mut stream: UnixStream,
+    authority: Arc<Mutex<Authority>>,
+    sampler: Arc<Mutex<inventory::Sampler>>,
+) -> io::Result<()> {
     stream.set_nonblocking(false)?;
     let uid = platform::peer_uid(&stream)?;
     let first = ipc::read(&mut stream)?;
@@ -386,8 +390,24 @@ fn serve(mut stream: UnixStream, authority: Arc<Mutex<Authority>>) -> io::Result
     drop(first);
     let mut previous = 1_u64;
     loop {
+        let deadline = Instant::now() + ipc::DEADLINE;
         let f = ipc::read(&mut stream)?;
-        let (code, payload, close) = {
+        let (code, payload, close) = if f.op == ipc::INVENTORY_READ
+            && version == ipc::INVENTORY_VERSION
+        {
+            inventory::read(
+                &authority,
+                &sampler,
+                uid,
+                app,
+                generation,
+                session,
+                version,
+                &mut previous,
+                &f,
+                deadline,
+            )?
+        } else {
             let mut a = authority.lock().map_err(|_| unavailable())?;
             if !a.live(uid, &app)
                 || a.generation != generation
@@ -460,11 +480,21 @@ pub fn run(directory: &Path) -> io::Result<()> {
             let store = custody::Store::open(Arc::clone(&root), virgin, policy)?;
             (root, Authority::durable(uid, store)?)
         }
+        ipc::INVENTORY_VERSION => {
+            let (virgin, policy) = custody::Policy::bootstrap_prefix(&mut bootstrap, until)?;
+            let overlay = inventory::Overlay::bootstrap(&mut bootstrap, until, &policy)?;
+            let root = Root::acquire(directory, uid, Some(virgin))?;
+            let store = custody::Store::open(Arc::clone(&root), virgin, policy)?;
+            let mut authority = Authority::durable(uid, store)?;
+            authority.inventory = Some(overlay);
+            (root, authority)
+        }
         _ => return Err(denied()),
     };
     let endpoint = Endpoint::bind(root)?;
     authority.publish(bootstrap)?;
     let authority = Arc::new(Mutex::new(authority));
+    let sampler = Arc::new(Mutex::new(inventory::Sampler::new()));
     let mut clients: Vec<JoinHandle<()>> = Vec::new();
     let result = loop {
         {
@@ -488,8 +518,9 @@ pub fn run(directory: &Path) -> io::Result<()> {
         match endpoint.listener.accept() {
             Ok((stream, _)) if clients.len() < MAX_CONNECTIONS => {
                 let a = Arc::clone(&authority);
+                let sampler = Arc::clone(&sampler);
                 match thread::Builder::new().spawn(move || {
-                    let _ = serve(stream, a);
+                    let _ = serve(stream, a, sampler);
                 }) {
                     Ok(handle) => clients.push(handle),
                     Err(e) => break Err(e),

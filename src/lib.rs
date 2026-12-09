@@ -9,8 +9,11 @@ mod custody;
 #[path = "../tests/support/custody.rs"]
 mod custody_test_support;
 mod host;
+mod inventory;
+#[cfg(test)]
+#[path = "../tests/support/inventory.rs"]
+mod inventory_test_support;
 mod ipc;
-// E5a has no daemon consumer until the separately reviewed E5b.
 #[allow(dead_code)]
 mod observation;
 #[allow(dead_code, unsafe_code)]
