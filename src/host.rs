@@ -1,20 +1,21 @@
 use crate::{
     auth::{self, Authority, Id},
+    custody,
     ipc::{self, Code, Frame},
     platform,
 };
 use fs2::FileExt;
 use std::{
     fs::{self, File, OpenOptions},
-    io,
+    io::{self, Write},
     os::unix::{
-        fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
+        fs::{FileExt as OsFileExt, FileTypeExt, MetadataExt, OpenOptionsExt},
         net::{UnixListener, UnixStream},
     },
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use subtle::ConstantTimeEq;
 
@@ -23,7 +24,7 @@ const MAX_CONNECTIONS: usize = 16;
 fn denied() -> io::Error {
     io::ErrorKind::PermissionDenied.into()
 }
-fn same(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+pub(crate) fn same(a: &fs::Metadata, b: &fs::Metadata) -> bool {
     a.dev() == b.dev() && a.ino() == b.ino()
 }
 
@@ -59,43 +60,151 @@ fn private_dir(path: &Path, uid: u32) -> io::Result<fs::Metadata> {
     Ok(meta)
 }
 
+pub(crate) struct Root {
+    pub path: PathBuf,
+    pub uid: u32,
+    pub dir: File,
+    pub identity: fs::Metadata,
+    pub lock_identity: fs::Metadata,
+    lock: File,
+    e2: bool,
+}
+
+impl Root {
+    // mode: None = E1, Some(true) = explicit virgin, Some(false) = existing.
+    fn acquire(directory: &Path, uid: u32, mode: Option<bool>) -> io::Result<Arc<Self>> {
+        let identity = private_dir(directory, uid)?;
+        if mode == Some(true) && fs::read_dir(directory)?.next().is_some() {
+            return Err(denied());
+        }
+        let dir = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(directory)?;
+        if !same(&identity, &dir.metadata()?) {
+            return Err(denied());
+        }
+        let mut options = OpenOptions::new();
+        options
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+        match mode {
+            None => {
+                options.create(true);
+            }
+            Some(true) => {
+                options.create_new(true);
+            }
+            Some(false) => {}
+        }
+        // E1 must refuse even a partial E2 root, before creating a lock.
+        if mode.is_none() {
+            Self::no_custody(directory)?;
+        }
+        let lock = options.open(directory.join("server.lock"))?;
+        let lock_identity = lock.metadata()?;
+        let root = Arc::new(Self {
+            path: directory.to_owned(),
+            uid,
+            dir,
+            identity,
+            lock_identity,
+            lock,
+            e2: mode.is_some(),
+        });
+        root.check_file(&root.path.join("server.lock"), &root.lock_identity)?;
+        FileExt::try_lock_exclusive(&root.lock)?;
+        if mode == Some(true) {
+            (&root.lock).write_all(b"LOXI-E2-LOCK-V1")?;
+            root.lock.sync_all()?;
+            root.dir.sync_all()?;
+        }
+        root.check()?;
+        if mode.is_none() {
+            Self::no_custody(directory)?;
+        }
+        if mode == Some(true) {
+            // Virgin is allowed only with our newly created lock, no residuals.
+            for entry in fs::read_dir(directory)? {
+                if entry?.file_name() != "server.lock" {
+                    return Err(denied());
+                }
+            }
+            root.lock.sync_all()?;
+            root.dir.sync_all()?;
+        }
+        match fs::symlink_metadata(directory.join("execution.sock")) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+            Ok(_) => return Err(denied()),
+        }
+        Ok(root)
+    }
+    fn no_custody(directory: &Path) -> io::Result<()> {
+        for name in [custody::MANIFEST, custody::STATE, custody::PENDING] {
+            match fs::symlink_metadata(directory.join(name)) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+                Ok(_) => return Err(denied()),
+            }
+        }
+        Ok(())
+    }
+    pub fn check_file(&self, path: &Path, m: &fs::Metadata) -> io::Result<()> {
+        let current = fs::symlink_metadata(path)?;
+        if !m.is_file()
+            || m.uid() != self.uid
+            || m.mode() & 0o7777 != 0o600
+            || m.nlink() != 1
+            || !current.is_file()
+            || current.uid() != self.uid
+            || current.mode() & 0o7777 != 0o600
+            || current.nlink() != 1
+            || !same(m, &current)
+            || !acl_safe(path, &current)?
+        {
+            return Err(denied());
+        }
+        Ok(())
+    }
+    pub fn check(&self) -> io::Result<()> {
+        if !same(&self.identity, &private_dir(&self.path, self.uid)?)
+            || !same(&self.identity, &self.dir.metadata()?)
+            || !same(&self.lock_identity, &self.lock.metadata()?)
+        {
+            return Err(denied());
+        }
+        self.check_file(&self.path.join("server.lock"), &self.lock_identity)?;
+        let expected: &[u8] = if self.e2 { b"LOXI-E2-LOCK-V1" } else { b"" };
+        let mut buf = [0; 16];
+        let n = OsFileExt::read_at(&self.lock, &mut buf, 0)?;
+        if n != expected.len()
+            || &buf[..n] != expected
+            || self.lock.metadata()?.len() != expected.len() as u64
+        {
+            return Err(denied());
+        }
+        Ok(())
+    }
+}
+
 struct Endpoint {
     listener: UnixListener,
     path: PathBuf,
     directory: PathBuf,
     dir_identity: fs::Metadata,
     socket_identity: fs::Metadata,
-    _lock: File,
+    root: Arc<Root>,
 }
 
 impl Endpoint {
-    fn bind(directory: &Path, uid: u32) -> io::Result<Self> {
+    fn bind(root: Arc<Root>) -> io::Result<Self> {
+        root.check()?;
+        let directory = &root.path;
+        let uid = root.uid;
         let dir_identity = private_dir(directory, uid)?;
-        let lock_path = directory.join("server.lock");
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-            .open(&lock_path)?;
-        let m = lock.metadata()?;
-        if !m.is_file()
-            || m.uid() != uid
-            || m.mode() & 0o7777 != 0o600
-            || m.nlink() != 1
-            || !same(&m, &fs::symlink_metadata(&lock_path)?)
-            || !acl_safe(&lock_path, &m)?
-        {
-            return Err(denied());
-        }
-        FileExt::try_lock_exclusive(&lock)?;
-        if !same(&dir_identity, &private_dir(directory, uid)?)
-            || !same(&m, &fs::symlink_metadata(&lock_path)?)
-            || !acl_safe(&lock_path, &m)?
-        {
-            return Err(denied());
-        }
         let path = directory.join("execution.sock");
         // No auto-unlink at startup, even if a probe would report ECONNREFUSED.
         match fs::symlink_metadata(&path) {
@@ -111,7 +220,7 @@ impl Endpoint {
             directory: directory.to_owned(),
             dir_identity,
             socket_identity,
-            _lock: lock,
+            root: Arc::clone(&root),
         };
         if !endpoint.socket_identity.file_type().is_socket()
             || endpoint.socket_identity.uid() != uid
@@ -136,8 +245,9 @@ impl Drop for Endpoint {
     fn drop(&mut self) {
         // Only remove our exact socket on orderly exit, while holding the lock.
         // The trusted owner must not concurrently replace endpoint paths.
-        if private_dir(&self.directory, self.dir_identity.uid())
-            .is_ok_and(|d| same(&d, &self.dir_identity))
+        if self.root.check().is_ok()
+            && private_dir(&self.directory, self.dir_identity.uid())
+                .is_ok_and(|d| same(&d, &self.dir_identity))
             && fs::symlink_metadata(&self.path).is_ok_and(|m| {
                 m.file_type().is_socket()
                     && m.uid() == self.dir_identity.uid()
@@ -156,7 +266,14 @@ fn unavailable() -> io::Error {
 fn valid_operation(f: &Frame) -> bool {
     matches!(
         f.op,
-        ipc::START | ipc::STATUS | ipc::CANCEL | ipc::READ_TERMINAL | ipc::REVOKE | ipc::SHUTDOWN
+        ipc::START
+            | ipc::STATUS
+            | ipc::CANCEL
+            | ipc::READ_TERMINAL
+            | ipc::REVOKE
+            | ipc::SHUTDOWN
+            | ipc::CUSTODY_INTENT
+            | ipc::CUSTODY_STATUS
     )
 }
 
@@ -183,6 +300,19 @@ fn operation(a: &mut Authority, app: &Id, f: &Frame) -> Code {
         }
         ipc::REVOKE => match <Id>::try_from(f.body.as_slice()) {
             Ok(id) if id != auth::ADMIN => {
+                if let Some(store) = &mut a.store {
+                    let code = match store.revoke(id) {
+                        Ok(code) => code,
+                        Err(_) => {
+                            a.stopping = true;
+                            return Code::Uncertain;
+                        }
+                    };
+                    if matches!(code, Code::Ok) {
+                        a.revoke(id);
+                    }
+                    return code;
+                }
                 if a.revoke(id) {
                     Code::Ok
                 } else {
@@ -206,52 +336,102 @@ fn serve(mut stream: UnixStream, authority: Arc<Mutex<Authority>>) -> io::Result
     stream.set_nonblocking(false)?;
     let uid = platform::peer_uid(&stream)?;
     let first = ipc::read(&mut stream)?;
-    if first.version != ipc::VERSION {
-        return ipc::reply(&mut stream, &first, ipc::ZERO, Code::Version, &[]);
+    let version = authority.lock().map_err(|_| unavailable())?.version();
+    if first.version != version {
+        return ipc::reply_version(&mut stream, &first, version, ipc::ZERO, Code::Version, &[]);
     }
     if first.op != ipc::AUTH
         || first.request != 1
         || first.session != ipc::ZERO
         || first.body.len() != 48
     {
-        return ipc::reply(&mut stream, &first, ipc::ZERO, Code::Unauthorized, &[]);
+        return ipc::reply_version(
+            &mut stream,
+            &first,
+            version,
+            ipc::ZERO,
+            Code::Unauthorized,
+            &[],
+        );
     }
     let app: Id = first.body[..16].try_into().unwrap();
     let cap: &[u8; 32] = first.body[16..].try_into().unwrap();
     let (session, generation) = {
-        let a = authority.lock().map_err(|_| unavailable())?;
+        let mut a = authority.lock().map_err(|_| unavailable())?;
+        if a.store.as_mut().is_some_and(|s| s.check().is_err()) {
+            a.stopping = true;
+            return ipc::reply_version(
+                &mut stream,
+                &first,
+                version,
+                ipc::ZERO,
+                Code::Uncertain,
+                &[],
+            );
+        }
         if !a.authenticate(uid, &app, cap) {
-            return ipc::reply(&mut stream, &first, ipc::ZERO, Code::Unauthorized, &[]);
+            return ipc::reply_version(
+                &mut stream,
+                &first,
+                version,
+                ipc::ZERO,
+                Code::Unauthorized,
+                &[],
+            );
         }
         (auth::random::<16>()?, a.generation)
     };
-    ipc::reply(&mut stream, &first, session, Code::Ok, &generation)?;
+    ipc::reply_version(&mut stream, &first, version, session, Code::Ok, &generation)?;
     // Drop the credential-bearing frame immediately after authentication.
     drop(first);
     let mut previous = 1_u64;
     loop {
         let f = ipc::read(&mut stream)?;
-        let (code, close) = {
+        let (code, payload, close) = {
             let mut a = authority.lock().map_err(|_| unavailable())?;
             if !a.live(uid, &app)
                 || a.generation != generation
                 || !bool::from(session.ct_eq(&f.session))
             {
-                (Code::Unauthorized, true)
-            } else if f.version != ipc::VERSION {
-                (Code::Version, true)
+                (Code::Unauthorized, vec![], true)
+            } else if f.version != version {
+                (Code::Version, vec![], true)
             } else if previous.checked_add(1) != Some(f.request) {
-                (Code::Replay, true)
+                (Code::Replay, vec![], true)
+            } else if a.store.as_mut().is_some_and(|s| s.check().is_err()) {
+                a.stopping = true;
+                (Code::Uncertain, vec![], true)
             } else {
                 previous = f.request;
-                let code = operation(&mut a, &app, &f);
+                let (code, payload) = if matches!(f.op, ipc::CUSTODY_INTENT | ipc::CUSTODY_STATUS) {
+                    if !a.permits(&app, f.op) || a.store.is_none() {
+                        (
+                            if version == ipc::VERSION {
+                                Code::Invalid
+                            } else {
+                                Code::Unauthorized
+                            },
+                            vec![],
+                        )
+                    } else {
+                        match a.store.as_mut().unwrap().operation(app, f.op, &f.body) {
+                            Ok(result) => result,
+                            Err(_) => {
+                                a.stopping = true;
+                                (Code::Uncertain, vec![])
+                            }
+                        }
+                    }
+                } else {
+                    (operation(&mut a, &app, &f), vec![])
+                };
                 let close = matches!(code, Code::Invalid | Code::Unauthorized) || a.stopping;
-                (code, close)
+                (code, payload, close)
             }
         };
         // The authorization/operation linearization point is under the lock.
         // An earlier response may arrive after revocation; no later operation is authorized.
-        ipc::reply(&mut stream, &f, session, code, &[])?;
+        ipc::reply_version(&mut stream, &f, version, session, code, &payload)?;
         if close {
             return Ok(());
         }
@@ -261,13 +441,41 @@ fn serve(mut stream: UnixStream, authority: Arc<Mutex<Authority>>) -> io::Result
 pub fn run(directory: &Path) -> io::Result<()> {
     let uid = platform::owner_uid()?;
     platform::private_umask();
-    let bootstrap = platform::take_bootstrap()?;
-    let endpoint = Endpoint::bind(directory, uid)?;
-    let authority = Arc::new(Mutex::new(Authority::bootstrap(bootstrap, uid)?));
+    let mut bootstrap = platform::take_bootstrap()?;
+    if platform::peer_uid(&bootstrap)? != uid {
+        return Err(denied());
+    }
+    let until = Instant::now() + ipc::DEADLINE;
+    let mut v = [0; 2];
+    ipc::read_exact(&mut bootstrap, &mut v, until)?;
+    let (root, authority) = match u16::from_be_bytes(v) {
+        ipc::VERSION => {
+            let root = Root::acquire(directory, uid, None)?;
+            let auth = Authority::legacy(&mut bootstrap, uid, until)?;
+            (root, auth)
+        }
+        ipc::CUSTODY_VERSION => {
+            let (virgin, policy) = custody::Policy::bootstrap(&mut bootstrap, until)?;
+            let root = Root::acquire(directory, uid, Some(virgin))?;
+            let store = custody::Store::open(Arc::clone(&root), virgin, policy)?;
+            (root, Authority::durable(uid, store)?)
+        }
+        _ => return Err(denied()),
+    };
+    let endpoint = Endpoint::bind(root)?;
+    authority.publish(bootstrap)?;
+    let authority = Arc::new(Mutex::new(authority));
     let mut clients: Vec<JoinHandle<()>> = Vec::new();
     let result = loop {
-        if authority.lock().map_err(|_| unavailable())?.stopping {
-            break Ok(());
+        {
+            let a = authority.lock().map_err(|_| unavailable())?;
+            if a.stopping {
+                break if a.store.as_ref().is_some_and(custody::Store::poisoned) {
+                    Err(unavailable())
+                } else {
+                    Ok(())
+                };
+            }
         }
         let mut i = 0;
         while i < clients.len() {

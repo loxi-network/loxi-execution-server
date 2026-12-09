@@ -3,6 +3,11 @@
 compile_error!("E1 pilot is macOS only");
 
 mod auth;
+mod custody;
+#[cfg(test)]
+#[allow(unsafe_code)]
+#[path = "../tests/support/custody.rs"]
+mod custody_test_support;
 mod host;
 mod ipc;
 #[allow(unsafe_code)]

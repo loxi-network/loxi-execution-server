@@ -99,6 +99,7 @@ dependencies = [
  "getrandom",
  "libc",
  "loxi-core",
+ "sha2",
  "subtle",
 ]
 
