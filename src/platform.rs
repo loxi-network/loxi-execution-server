@@ -155,3 +155,89 @@ pub fn take_bootstrap() -> io::Result<UnixStream> {
     stream.set_nonblocking(false)?;
     Ok(stream)
 }
+
+/// OS-observed identity of this daemon, never an identity of a runner.
+/// The OS boot UUID is distinct from the random IPC boot generation.
+pub fn daemon_identity(uid: u32) -> io::Result<crate::custody::ProcessIdentity> {
+    let mut raw = [0u8; 37];
+    let mut len = raw.len();
+    // SAFETY: fixed sysctl key; output points to len writable bytes.
+    if unsafe {
+        libc::sysctlbyname(
+            c"kern.bootsessionuuid".as_ptr(),
+            raw.as_mut_ptr().cast(),
+            &mut len,
+            ptr::null_mut(),
+            0,
+        )
+    } != 0
+        || len != 37
+        || raw[36] != 0
+    {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut boot = [0u8; 16];
+    let mut n = 0;
+    for (i, b) in raw[..36].iter().enumerate() {
+        if matches!(i, 8 | 13 | 18 | 23) {
+            if *b != b'-' {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            continue;
+        }
+        let digit = match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            b'A'..=b'F' => b - b'A' + 10,
+            _ => return Err(io::ErrorKind::InvalidData.into()),
+        };
+        boot[n / 2] |= digit << if n % 2 == 0 { 4 } else { 0 };
+        n += 1;
+    }
+    let pid = std::process::id();
+    // SAFETY: proc_bsdinfo is a C POD struct. Exact struct size is checked.
+    let mut info: libc::proc_bsdinfo = unsafe { zeroed() };
+    let size = size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    if unsafe {
+        libc::proc_pidinfo(
+            pid as libc::c_int,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&mut info as *mut libc::proc_bsdinfo).cast(),
+            size,
+        )
+    } != size
+        || info.pbi_pid != pid
+        || info.pbi_uid != uid
+        || info.pbi_ruid != uid
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let id = crate::custody::ProcessIdentity {
+        boot,
+        pid,
+        uid,
+        sec: info.pbi_start_tvsec,
+        usec: info.pbi_start_tvusec,
+    };
+    if !id.valid() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(id)
+}
+
+#[cfg(test)]
+pub fn test_crash_now() -> ! {
+    // SAFETY: private test executable only. SIGKILL to the current process,
+    // no destructors, no arbitrary target and no production hook.
+    unsafe {
+        if libc::kill(libc::getpid(), libc::SIGKILL) != 0 {
+            libc::_exit(127);
+        }
+        // Delivery may not be synchronous on a multithreaded process.
+        // Do not race it with a normal _exit.
+        loop {
+            libc::pause();
+        }
+    }
+}

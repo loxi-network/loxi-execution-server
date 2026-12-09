@@ -5,6 +5,7 @@ use std::{
 };
 
 pub const VERSION: u16 = 1;
+pub const CUSTODY_VERSION: u16 = 2;
 pub const HEADER: usize = 2 + 1 + 8 + 16;
 pub const MAX_FRAME: usize = HEADER + loxi_core::MAX_FRAME_BYTES;
 pub const AUTH: u8 = 1;
@@ -14,6 +15,8 @@ pub const CANCEL: u8 = 4;
 pub const READ_TERMINAL: u8 = 5;
 pub const REVOKE: u8 = 6;
 pub const SHUTDOWN: u8 = 7;
+pub const CUSTODY_INTENT: u8 = 8;
+pub const CUSTODY_STATUS: u8 = 9;
 pub const ZERO: [u8; 16] = [0; 16];
 pub const DEADLINE: Duration = Duration::from_secs(3);
 
@@ -27,6 +30,11 @@ pub enum Code {
     Replay = 4,
     ExecutionDisabled = 5,
     NotFound = 6,
+    Stale = 8,
+    Busy = 9,
+    Conflict = 10,
+    Quarantined = 11,
+    Uncertain = 12,
 }
 
 pub struct Frame {
@@ -106,16 +114,17 @@ pub fn read(s: &mut UnixStream) -> io::Result<Frame> {
     })
 }
 
-pub fn reply(
+pub fn reply_version(
     s: &mut UnixStream,
     frame: &Frame,
+    version: u16,
     session: [u8; 16],
     code: Code,
     payload: &[u8],
 ) -> io::Result<()> {
     let mut bytes = Vec::with_capacity(4 + HEADER + 2 + payload.len());
     bytes.extend_from_slice(&((HEADER + 2 + payload.len()) as u32).to_be_bytes());
-    bytes.extend_from_slice(&VERSION.to_be_bytes());
+    bytes.extend_from_slice(&version.to_be_bytes());
     bytes.push(frame.op | 0x80);
     bytes.extend_from_slice(&frame.request.to_be_bytes());
     bytes.extend_from_slice(&session);
