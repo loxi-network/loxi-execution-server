@@ -1,5 +1,4 @@
-//! E5a only: local observations, never a permit or a Core inventory.
-//! No daemon/IPC consumer is wired until the separately approved E5b.
+//! Local observations, never a permit or a Core inventory.
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::observation_native::NativeSource;
@@ -397,6 +396,8 @@ impl<S: HardwareSource, C: LocalClock> Observer<S, C> {
     pub(crate) fn refresh(&mut self) -> Result<&Snapshot, ObservationError> {
         self.latest = None;
         let started = self.sample_clock()?;
+        #[cfg(test)]
+        crate::inventory::test_pause();
         let observed = Observed::sample(&self.source);
         let finished = self.sample_clock()?;
         let expires_utc_ms = started
@@ -426,6 +427,12 @@ impl<S: HardwareSource, C: LocalClock> Observer<S, C> {
     /// A successful read is an observation only, never a detached permit.
     /// It does not renew TTL or mutate custody. Expiry is exclusive.
     pub(crate) fn current(&mut self) -> Result<Option<&Snapshot>, ObservationError> {
+        Ok(self.current_with_ttl()?.map(|(s, _)| s))
+    }
+
+    pub(crate) fn current_with_ttl(
+        &mut self,
+    ) -> Result<Option<(&Snapshot, u32)>, ObservationError> {
         let now = self.sample_clock()?;
         if self
             .latest
@@ -434,7 +441,11 @@ impl<S: HardwareSource, C: LocalClock> Observer<S, C> {
         {
             self.latest = None;
         }
-        Ok(self.latest.as_ref())
+        Ok(self.latest.as_ref().map(|s| {
+            let utc = s.expires_utc_ms - now.utc_ms;
+            let mono = (s.expires_monotonic - now.monotonic).as_millis();
+            (s, utc.min(mono as u64) as u32)
+        }))
     }
 }
 
