@@ -1,33 +1,64 @@
-# LOXI-66 E1 local IPC v1
+# Current local IPC contract (C6 / LOXI-75)
 
-Approved boundary: [ADR-0001](ADR-0001-E1.md). Pilot macOS only. Rust 1.88, independent native process, no runtime, runner, queue, task store, network listener or SDK Worker. Core is pinned at 9313bd761f96da1b609326ef77dedbc1bc24bbb5 (tree b1aa5a834e1fd338fe98ddc09c1f5070f3785fd0). Worker SDK reference for E2/E3: 11aaf74d3437f41ca42972d66b5d5fbad6a7b5ec (tree aec6468c351098ea2eadcfda7cb33c145dffb16a).
+The historical E1 security boundary remains (ADR-0001-E1.md), now integrated
+with one durable custody store and one observation overlay. No E1-only,
+custody-only or inventory-only compatibility modes. Technical wire
+discriminator u16=4 rejects previous layouts, not a parallel protocol.
 
-## Owner bootstrap and lifecycle
+## Bootstrap and lifecycle
 
-The trusted owner supervisor starts the binary with one argument, the canonical absolute path of a pre-created owner-owned 0700 directory, and a connected Unix stream socketpair endpoint inherited as FD 3. This directory must be dedicated to the single pilot instance, with no symlink components, no untrusted writable ancestors (root-owned sticky shared directories are permitted). There is no default service, automatic installation or public listener. The process refuses setuid execution. The supervisor must retain the other socketpair endpoint privately and pass only that descriptor to the child; it must not distribute the bootstrap descriptor or admin credential to applications. No credential in argv, environment, filesystem or diagnostics.
-
-The server checks connected Unix stream type and OS-reported peer UID for bootstrap and client connections. It acquires a 0600 owner-owned regular lock (single link, no symlink), holds its exclusive lock for its lifetime, and binds execution.sock with mode 0600 from publication via process umask. It checks Darwin extended ACLs on the directory, its ancestors, lock and socket: only absent or deny-only ACLs are accepted; grants or unknown ACL state are rejected even with private POSIX mode. The private directory is the single owner-chosen instance boundary; the trusted owner must not start multiple independent directories for this host or replace paths while the daemon runs. If any socket path already exists the daemon refuses, even if stale; no startup unlink. Orderly admin shutdown removes only the original socket after comparing filesystem identity under the lock; it leaves the lock file. After abnormal exit the owner must independently confirm the original daemon stopped and explicitly remove the stale socket before restarting; ambiguity remains blocked. The lock is not physical resource custody. No filesystem attack protection is claimed against an arbitrary malicious same-UID process or owner who changes the private directory or lock concurrently.
-
-Bootstrap request: u16 version=1, u8 count (1..16), then count entries of application ID [16] (nonzero, unique) and scope mask u8 (nonzero subset of 0x0f: START=1, STATUS=2, CANCEL=4, READ_TERMINAL=8). The supervisor shuts down the write half; trailing bytes or malformed config refuse the entire boot. On success the daemon generates distinct random nonzero 32-byte capabilities and a nonzero random 16-byte boot generation using getrandom. Response: u16 version, generation [16], u8 count including admin, then count pairs (application ID [16], capability [32]) sorted by ID; zero ID is admin, never a normal app. EOF follows. The owner distributes each app's own capability through its private approved descriptor/channel, not through public files, argv or env. This delivery is a trusted supervisor responsibility; the test harness uses in-memory credentials and real Unix streams, including distribution through inherited private socketpairs to independent application processes. No installation/provisioning UI or stronger same-UID process identity is claimed.
+The owner starts the daemon with the canonical private 0700 root and
+inherited connected Unix stream FD 3. Peer UID, private ownership,
+ancestor ACLs, no symlink/hardlink, exclusive server lock, and exact
+manifest/state continuity must be checked before socket publication.
+FD 3 is close-on-exec. No credentials in argv/env/files/diagnostics.
+Request is u16 discriminator, then the mandatory custody configuration
+and provider policy frame documented in CUSTODY-V1.md, followed by the
+mandatory observation overlay documented in INVENTORY-V1.md (may be
+empty). Owner half-closes write; reject malformed/trailing bytes before
+root acquisition. Reply: u16 discriminator, nonzero random process
+generation [16], count u8, sorted app ID [16] + distinct random capability
+[32] entries, admin zero ID, no revoked app. No credential regrant.
 
 ## Framing
 
-All integers big-endian. Each frame is u32 length (excludes prefix), u16 version=1, u8 opcode, u64 correlation, session [16], body. Fixed header 27 bytes, maximum length 27+65536=65563; length checked before allocating body. Responses have opcode OR 0x80, same correlation, session, u16 result and typed payload, at most 45 bytes excluding prefix. No variable strings or paths. Lengths exact; no ignored trailing fields. An invalid length, incomplete frame, I/O timeout or disconnect closes the stream without a response when correlation is unavailable. Every frame has an absolute three-second read deadline (including prefix), and replies have an absolute three-second write deadline. Up to 16 active connections; excess connections closed. Bootstrap request/reply each have three-second deadlines.
+All integers big endian. u32 length excluding prefix, u16 discriminator,
+u8 opcode, u64 sequence, session [16], body. Header 27 bytes; maximum
+27+Core MAX_FRAME_BYTES (65536) before body allocation. Responses use
+the same discriminator, opcode OR 0x80, echoed sequence and session,
+u16 result, typed payload. Absolute 3s frame read/write deadlines,
+bounded clients and canonical payload validation; no arbitrary commands,
+filesystem paths or network destinations.
 
-| Opcode | Request body | Scope / E1 response |
+| Opcode | Body | Scope/result |
 |---|---|---|
-| 1 AUTH | app [16], capability [32]; zero session, correlation 1 | UID plus matching cap and live app; Ok with new session in header and boot generation [16] in payload |
-| 2 START | exact canonical Core TaskRequest bytes | START; canonical valid -> ExecutionDisabled, no task/handle/queue/child |
-| 3 STATUS | nonzero opaque task ID [16] | STATUS; NotFound |
-| 4 CANCEL | nonzero opaque task ID [16] | CANCEL; NotFound |
-| 5 READ_TERMINAL | nonzero opaque task ID [16] | READ_TERMINAL; NotFound |
-| 6 REVOKE | nonzero app ID [16] | admin only; Ok if known, NotFound otherwise |
-| 7 SHUTDOWN | empty | admin only; Ok and orderly shutdown |
+| 1 AUTH | app [16] + capability [32], seq=1, zero session | Ok with new connection-local nonzero session and generation [16] |
+| 2 START | canonical Core TaskRequest | bit 1; exact owner, ExecutionDisabled, no task execution |
+| 3 STATUS | canonical Core LeaseCorrelation | bit 2; exact owner/host, ExecutionDisabled, no execution status proof |
+| 4 CANCEL | canonical Core LeaseCorrelation | bit 4; exact owner/host, ExecutionDisabled, no cancellation acknowledgement or release |
+| 5 READ_TERMINAL | canonical Core LeaseCorrelation | bit 8; exact owner/host, ExecutionDisabled, no result/cese/receipt |
+| 6 REVOKE | nonzero app ID [16] | admin only; durable revoke/quarantine, then Ok |
+| 7 SHUTDOWN | empty | admin only; orderly stop, no release |
+| 8 CUSTODY_INTENT | original preimages, see custody spec | bit 16; cooperative exclusion only, not role6 or execution admission |
+| 9 CUSTODY_STATUS | empty or exact local alias + correlation, see custody spec | bit 32; revision or own local retained state, never proof |
+| 10 INVENTORY_READ | empty | explicit overlay entry, see inventory spec |
 
-After AUTH, correlation must increment by exactly one per frame (no wrap), and session must match the connection. Each authorization and dispatch is serialized under the authority mutex; app and generation are revalidated every time. REVOKE invalidates all active and future sessions of the app immediately at that linearization point. An earlier response can arrive later; no new operation can be authorized after revocation. Disconnect invalidates the session, and neither session nor capabilities survive restart; new credentials require fresh supervisor bootstrap. Admin cannot START or access task operations. App cannot revoke or shut down. No cross-session replay, no caching authorization after connection establishment. A duplicate semantic TaskRequest in a new correlation cannot create a task because execution is disabled.
+For AUTH, wrong session/seq/op/body/capability/UID closes; wrong discriminator
+returns Version without session. After AUTH each request increments seq by
+exactly one (no wrap) and must use that connection's session. Local authority
+and durable store are revalidated under the same lock; inventory releases
+the lock during bounded measurement and checks again before returning.
+An earlier linearized response can arrive after revocation, but no later
+operation is authorized. Transport loss is uncertainty, not no effect.
+No detached permits, recovery/signing endpoints, or proof from NotFound.
 
-Result codes (u16): 0 Ok, 1 Unauthorized, 2 Invalid, 3 Version, 4 Replay, 5 ExecutionDisabled, 6 NotFound, 7 Unavailable (reserved; no current emission). Only AUTH Ok carries a payload. Invalid, unauthorized, incompatible version or replay closes the connection. All errors contain codes only, no input echo or credentials. Unauthenticated malformed handshake receives Unauthorized if a valid header is present; invalid framing closes. Unknown opcode receives Invalid only after live session authentication. START accepts only exact Core canonical bytes (decode and re-encode equality), never arbitrary commands, endpoints or paths; shape validation is not an execution authorization. E1 never produces task results, completion proofs or ACKs.
+Codes u16: 0 Ok, 1 Unauthorized, 2 Invalid, 3 Version, 4 Replay,
+5 ExecutionDisabled, 6 NotFound (local record/app absence only),
+8 Stale, 9 Busy, 10 Conflict, 11 Quarantined, 12 Uncertain. Invalid,
+Unauthorized, Version, Replay and Uncertain close. Only AUTH Ok,
+CUSTODY_INTENT Ok, CUSTODY_STATUS Ok/Quarantined and INVENTORY_READ Ok
+carry their typed payload; no credential echo or input echo. An uncertain
+store poisons authority and stops service.
 
-## Boundaries
-
-The test is possession-based authorization; UID and 0600 are not isolation from arbitrary hostile processes with the same UID capable of reading memory/descriptors or controlling the owner. The trusted owner must protect descriptor distribution and the private directory. No persistent custody, hardware identity, remote attestation, network transport, process supervision, or recovery of execution is implemented. No guarantee of availability against local clients occupying the bounded connection slots. The platform FFI module is limited to getuid/geteuid, getpeereid, umask, descriptor socket validation, FD ownership/CLOEXEC and read-only Darwin ACL inspection using the system sys/acl.h declarations; no process creation or arbitrary syscall dispatch. The test harness alone uses child process creation to exercise the server. Worker SDK requires real Custody, LiveGate and Executor; E1 supplies none and never calls Worker::create/invoke. E2/E3 remain separate gates.
+No old bootstrap/frame parser, no downgrade, no runtime or positive
+Node confirmation. See README for scope and remaining physical gates.

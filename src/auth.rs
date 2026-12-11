@@ -3,9 +3,7 @@ use std::{collections::BTreeMap, io, net::Shutdown, os::unix::net::UnixStream, t
 use subtle::ConstantTimeEq;
 
 pub type Id = [u8; 16];
-const MAX_APPS: usize = 16;
 pub const ADMIN: Id = ipc::ZERO;
-pub const ALL_SCOPES: u8 = 0x0f;
 
 struct App {
     capability: [u8; 32],
@@ -18,8 +16,8 @@ pub struct Authority {
     pub generation: Id,
     apps: BTreeMap<Id, App>,
     pub stopping: bool,
-    pub store: Option<Store>,
-    pub inventory: Option<crate::inventory::Overlay>,
+    pub store: Store,
+    pub inventory: crate::inventory::Overlay,
 }
 
 pub fn random<const N: usize>() -> io::Result<[u8; N]> {
@@ -32,38 +30,11 @@ pub fn random<const N: usize>() -> io::Result<[u8; N]> {
 }
 
 impl Authority {
-    pub fn legacy(channel: &mut UnixStream, uid: u32, until: Instant) -> io::Result<Self> {
-        let mut count = [0; 1];
-        ipc::read_exact(channel, &mut count, until)?;
-        let count = count[0] as usize;
-        if !(1..=MAX_APPS).contains(&count) {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        let mut apps = BTreeMap::new();
-        for _ in 0..count {
-            let mut entry = [0; 17];
-            ipc::read_exact(channel, &mut entry, until)?;
-            let id: Id = entry[..16].try_into().unwrap();
-            let scopes = entry[16];
-            if id == ADMIN || scopes == 0 || scopes & !ALL_SCOPES != 0 || apps.contains_key(&id) {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
-            Self::insert(&mut apps, id, scopes)?;
-        }
-        ipc::expect_eof(channel, until)?;
-        Self::insert(&mut apps, ADMIN, 0)?;
-        let generation = random()?;
-        Ok(Self {
-            uid,
-            generation,
-            apps,
-            stopping: false,
-            store: None,
-            inventory: None,
-        })
-    }
-
-    pub fn durable(uid: u32, store: Store) -> io::Result<Self> {
+    pub fn durable(
+        uid: u32,
+        store: Store,
+        inventory: crate::inventory::Overlay,
+    ) -> io::Result<Self> {
         let mut apps = BTreeMap::new();
         for (idx, a) in store.policy().apps.iter().enumerate() {
             if !store.revoked(idx) {
@@ -76,19 +47,13 @@ impl Authority {
             generation: random()?,
             apps,
             stopping: false,
-            store: Some(store),
-            inventory: None,
+            store,
+            inventory,
         })
     }
 
     pub fn version(&self) -> u16 {
-        if self.inventory.is_some() {
-            ipc::INVENTORY_VERSION
-        } else if self.store.is_some() {
-            ipc::CUSTODY_VERSION
-        } else {
-            ipc::VERSION
-        }
+        ipc::VERSION
     }
 
     pub fn publish(&self, mut channel: UnixStream) -> io::Result<()> {

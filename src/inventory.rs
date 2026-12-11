@@ -111,12 +111,12 @@ fn binding(a: &mut Authority, uid: u32, app: Id, generation: Id) -> Result<Bindi
     if !a.live(uid, &app) || a.generation != generation {
         return Err(Code::Unauthorized);
     }
-    let store = a.store.as_mut().ok_or(Code::Invalid)?;
+    let store = &mut a.store;
     if store.check().is_err() {
         a.stopping = true;
         return Err(Code::Uncertain);
     }
-    let overlay = a.inventory.as_ref().ok_or(Code::Invalid)?;
+    let overlay = &a.inventory;
     let entry = overlay.entry(app).ok_or(Code::Unauthorized)?;
     let (manifest, revision, _) = store.inventory_binding();
     Ok(Binding {
@@ -193,7 +193,7 @@ pub(crate) fn read(
             return Ok(failure(Code::Replay));
         }
         *previous = f.request;
-        if version != ipc::INVENTORY_VERSION || !f.body.is_empty() {
+        if version != ipc::VERSION || !f.body.is_empty() {
             return Ok(failure(Code::Invalid));
         }
         match binding(&mut a, uid, app, generation) {
@@ -231,7 +231,7 @@ pub(crate) fn read(
         Ok(Some((s, ttl))) if ttl > 0 => (s, ttl),
         _ => return Ok(failure(Code::Stale)),
     };
-    let store = a.store.as_ref().unwrap();
+    let store = &a.store;
     let (_, revision, hold) = store.inventory_binding();
     let policy = store.policy();
     let own = policy
@@ -480,11 +480,11 @@ mod tests {
     fn hold_during_slow_sample_revalidates_revision_and_busy() {
         let t = Temp::new();
         let gate = Temp::new();
-        let (mut p, c) = boot_version(harness(&t.0, &gate.0), &config3(true), 3);
-        let mut a = Peer::new(&t.0, &c, A, 3);
+        let (mut p, c) = boot_version(harness(&t.0, &gate.0), &inventory_config(true), WIRE);
+        let mut a = Peer::new(&t.0, &c, A, WIRE);
         a.begin(READ, &[]);
         ready(&gate);
-        let mut b = Peer::new(&t.0, &c, B, 3);
+        let mut b = Peer::new(&t.0, &c, B, WIRE);
         b.call(READ, &[], BUSY);
         b.call(CLAIM, &claim(1, ALIAS_B, JOB_B, INTENT_B), OK);
         release(&gate);
@@ -495,18 +495,18 @@ mod tests {
         assert_eq!(u64_at(&data, 18), 1); // same sample, new custody projection
         drop(a);
         drop(b);
-        shutdown_version(&t.0, &c, &mut p, 3);
+        shutdown_version(&t.0, &c, &mut p, WIRE);
     }
 
     #[test]
     fn revoke_during_slow_sample_denies_before_return_and_persists() {
         let t = Temp::new();
         let gate = Temp::new();
-        let (mut p, c) = boot_version(harness(&t.0, &gate.0), &config3(true), 3);
-        let mut a = Peer::new(&t.0, &c, A, 3);
+        let (mut p, c) = boot_version(harness(&t.0, &gate.0), &inventory_config(true), WIRE);
+        let mut a = Peer::new(&t.0, &c, A, WIRE);
         a.begin(READ, &[]);
         ready(&gate);
-        let mut admin = Peer::new(&t.0, &c, ADMIN, 3);
+        let mut admin = Peer::new(&t.0, &c, ADMIN, WIRE);
         admin.call(REVOKE, &A, OK);
         let state = fs::read(t.0.join("custody.state")).unwrap();
         assert_eq!(u64_at(&state, 40), 2);
@@ -514,20 +514,20 @@ mod tests {
         a.end(READ, DENIED);
         closed(&mut a.s);
         drop(admin);
-        shutdown_version(&t.0, &c, &mut p, 3);
-        let (mut p, c2) = boot_version(harness(&t.0, &gate.0), &config3(false), 3);
+        shutdown_version(&t.0, &c, &mut p, WIRE);
+        let (mut p, c2) = boot_version(harness(&t.0, &gate.0), &inventory_config(false), WIRE);
         assert!(!c2.caps.contains_key(&A));
-        let data = Peer::new(&t.0, &c2, B, 3).call(READ, &[], OK);
+        let data = Peer::new(&t.0, &c2, B, WIRE).call(READ, &[], OK);
         validate_header(&data, c2.generation, 2);
-        shutdown_version(&t.0, &c2, &mut p, 3);
+        shutdown_version(&t.0, &c2, &mut p, WIRE);
     }
 
     #[test]
     fn overlong_sample_has_no_payload_or_cached_fallback() {
         let t = Temp::new();
         let gate = Temp::new();
-        let (mut p, c) = boot_version(harness(&t.0, &gate.0), &config3(true), 3);
-        let mut a = Peer::new(&t.0, &c, A, 3);
+        let (mut p, c) = boot_version(harness(&t.0, &gate.0), &inventory_config(true), WIRE);
+        let mut a = Peer::new(&t.0, &c, A, WIRE);
         a.begin(READ, &[]);
         ready(&gate);
         // Exceeds both the request budget and E5a dual-clock TTL.
@@ -538,15 +538,15 @@ mod tests {
         validate_header(&b, c.generation, 31);
         assert_eq!(u64_at(&b, 18), 1);
         drop(a);
-        shutdown_version(&t.0, &c, &mut p, 3);
+        shutdown_version(&t.0, &c, &mut p, WIRE);
     }
 
     #[test]
     fn poison_during_slow_sample_never_discloses() {
         let t = Temp::new();
         let gate = Temp::new();
-        let (mut p, c) = boot_version(harness(&t.0, &gate.0), &config3(true), 3);
-        let mut a = Peer::new(&t.0, &c, A, 3);
+        let (mut p, c) = boot_version(harness(&t.0, &gate.0), &inventory_config(true), WIRE);
+        let mut a = Peer::new(&t.0, &c, A, WIRE);
         a.begin(READ, &[]);
         ready(&gate);
         fs::write(t.0.join("custody.pending"), b"unknown").unwrap();

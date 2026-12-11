@@ -1,5 +1,6 @@
 //! Independent wire client driving the actual daemon binary on macOS.
-use loxi_core::*;
+#[path = "support/custody.rs"]
+mod support;
 use std::{
     collections::BTreeMap,
     fs::{self, DirBuilder},
@@ -23,8 +24,7 @@ use std::{
 const A: [u8; 16] = [1; 16];
 const B: [u8; 16] = [2; 16];
 const ADMIN: [u8; 16] = [0; 16];
-const MISSING: [u8; 16] = [7; 16];
-const V: u16 = 1;
+const V: u16 = support::WIRE;
 const MAX: u32 = 27 + 65_536;
 const AUTH: u8 = 1;
 const START: u8 = 2;
@@ -39,7 +39,6 @@ const INVALID: u16 = 2;
 const VERSION: u16 = 3;
 const REPLAY: u16 = 4;
 const DISABLED: u16 = 5;
-const NOT_FOUND: u16 = 6;
 
 struct Temp(PathBuf);
 impl Temp {
@@ -119,13 +118,14 @@ fn spawn_with_private_fd(mut cmd: Command) -> (Daemon, UnixStream) {
 }
 
 fn config(entries: &[([u8; 16], u8)]) -> Vec<u8> {
-    let mut b = V.to_be_bytes().to_vec();
-    b.push(entries.len() as u8);
-    for (id, scopes) in entries {
-        b.extend_from_slice(id);
-        b.push(*scopes);
-    }
-    b
+    support::config_for(true, entries, support::acceptance())
+}
+fn existing(entries: &[([u8; 16], u8)]) -> Vec<u8> {
+    support::config_for(false, entries, support::acceptance())
+}
+const APPS: [([u8; 16], u8); 2] = [(A, 15), (B, 2)];
+fn status(app: [u8; 16]) -> Vec<u8> {
+    support::execution_status(app)
 }
 
 struct Credentials {
@@ -134,12 +134,17 @@ struct Credentials {
 }
 fn boot(dir: &Path) -> (Daemon, Credentials) {
     let (daemon, mut owner) = spawn(dir);
-    owner.write_all(&config(&[(A, 15), (B, 2)])).unwrap();
+    let request = if dir.join("custody.manifest").exists() {
+        existing(&APPS)
+    } else {
+        config(&APPS)
+    };
+    owner.write_all(&request).unwrap();
     owner.shutdown(Shutdown::Write).unwrap();
     let mut head = [0; 19];
     owner.read_exact(&mut head).expect("bootstrap header");
     assert_eq!(&head[..2], &V.to_be_bytes());
-    assert_eq!(head[18], 3);
+    assert!((2..=3).contains(&head[18]));
     let generation = head[2..18].try_into().unwrap();
     assert_ne!(generation, ADMIN);
     let mut caps = BTreeMap::new();
@@ -153,7 +158,7 @@ fn boot(dir: &Path) -> (Daemon, Credentials) {
         assert!(caps.insert(id, cap).is_none());
     }
     assert_eq!(owner.read(&mut [0; 1]).unwrap(), 0);
-    assert!(caps.contains_key(&A) && caps.contains_key(&B) && caps.contains_key(&ADMIN));
+    assert!(caps.contains_key(&B) && caps.contains_key(&ADMIN));
     (daemon, Credentials { generation, caps })
 }
 
@@ -267,54 +272,7 @@ fn shutdown(dir: &Path, creds: &Credentials, daemon: &mut Daemon) {
 }
 
 fn task() -> Vec<u8> {
-    let name = |s| Name::new(s).unwrap();
-    let q = |s| QualifiedId {
-        domain: name("compute"),
-        name: name(s),
-        version: 1,
-    };
-    let profile = ProfileIdentity {
-        schema: q("profile"),
-        artifact: Digest([11; 32]),
-        descriptor: Digest([12; 32]),
-        capabilities: List(vec![q("hash")]),
-    };
-    encode(&TaskRequest {
-        key: IdempotencyKey {
-            domain: name("compute"),
-            owner: Owner {
-                authority: AuthorityId([1; 16]),
-                kind: OwnerKind::Client,
-                subject: OwnerId([6; 16]),
-            },
-            request: RequestId([7; 16]),
-        },
-        requirement: Requirement {
-            operation: q("hash"),
-            profile: profile.reference().unwrap(),
-            required: List(vec![q("hash")]),
-            affinities: List(vec![]),
-            resources: ResourceBounds {
-                minimum: List(vec![ResourceAmount {
-                    kind: ResourceKind::Cpu,
-                    unit: Unit::Millicores,
-                    amount: 1000,
-                }]),
-            },
-            inputs: List(vec![]),
-            parameters: None,
-            window: Validity {
-                issued_ms: 9000,
-                expires_ms: 30000,
-            },
-            policy: ExecutionPolicy {
-                retry: RetryPolicy::Never,
-                payment: PaymentPolicy::FreeOnly,
-                max_runtime_ms: 5000,
-            },
-        },
-    })
-    .unwrap()
+    support::canonical_task()
 }
 
 #[test]
@@ -333,10 +291,10 @@ fn two_apps_shared_daemon_and_start_is_disabled() {
     let mut b = Client::new(&t.0, &creds, B);
     assert_ne!(a.session, b.session);
     a.call(START, &task(), DISABLED);
-    a.call(STATUS, &MISSING, NOT_FOUND);
-    a.call(CANCEL, &MISSING, NOT_FOUND);
-    a.call(READ_TERMINAL, &MISSING, NOT_FOUND);
-    b.call(STATUS, &MISSING, NOT_FOUND);
+    a.call(STATUS, &status(A), DISABLED);
+    a.call(CANCEL, &status(A), DISABLED);
+    a.call(READ_TERMINAL, &status(A), DISABLED);
+    b.call(STATUS, &status(B), DISABLED);
     // E1 has no task state or child; check real OS process tree and private dir.
     let ps = Command::new("/bin/ps")
         .args(["-axo", "ppid="])
@@ -352,7 +310,15 @@ fn two_apps_shared_daemon_and_start_is_disabled() {
         .map(|e| e.unwrap().file_name())
         .collect();
     names.sort();
-    assert_eq!(names, ["execution.sock", "server.lock"]);
+    assert_eq!(
+        names,
+        [
+            "custody.manifest",
+            "custody.state",
+            "execution.sock",
+            "server.lock"
+        ]
+    );
     b.call(START, &task(), UNAUTHORIZED);
     closed(&mut b.s);
     drop(a);
@@ -364,7 +330,7 @@ fn invalid_capabilities_scopes_revocation_and_restart() {
     let t = Temp::new();
     let (mut daemon, creds) = boot(&t.0);
     let mut no_auth = connect(&t.0);
-    let r = exchange(&mut no_auth, V, STATUS, 1, ADMIN, &MISSING);
+    let r = exchange(&mut no_auth, V, STATUS, 1, ADMIN, &status(A));
     assert_eq!(r.code, UNAUTHORIZED);
     closed(&mut no_auth);
     denied_auth(&t.0, [3; 16], &[0; 32]);
@@ -381,12 +347,12 @@ fn invalid_capabilities_scopes_revocation_and_restart() {
     let mut a2 = Client::new(&t.0, &creds, A);
     let mut b = Client::new(&t.0, &creds, B);
     Client::new(&t.0, &creds, ADMIN).call(REVOKE, &A, OK);
-    a.call(STATUS, &MISSING, UNAUTHORIZED);
-    a2.call(STATUS, &MISSING, UNAUTHORIZED);
+    a.call(STATUS, &status(A), UNAUTHORIZED);
+    a2.call(STATUS, &status(A), UNAUTHORIZED);
     closed(&mut a.s);
     closed(&mut a2.s);
     denied_auth(&t.0, A, &creds.caps[&A]);
-    b.call(STATUS, &MISSING, NOT_FOUND);
+    b.call(STATUS, &status(B), DISABLED);
     drop(b);
     shutdown(&t.0, &creds, &mut daemon);
     let (mut second, fresh) = boot(&t.0);
@@ -394,7 +360,8 @@ fn invalid_capabilities_scopes_revocation_and_restart() {
     for id in [A, B, ADMIN] {
         denied_auth(&t.0, id, &creds.caps[&id]);
     }
-    Client::new(&t.0, &fresh, A).call(START, &task(), DISABLED);
+    assert!(!fresh.caps.contains_key(&A));
+    Client::new(&t.0, &fresh, B).call(STATUS, &status(B), DISABLED);
     shutdown(&t.0, &fresh, &mut second);
 }
 
@@ -404,15 +371,15 @@ fn session_replay_disconnect_version_and_strict_payloads() {
     let (mut daemon, creds) = boot(&t.0);
     let mut a = Client::new(&t.0, &creds, A);
     let mut other = Client::new(&t.0, &creds, A);
-    let r = exchange(&mut other.s, V, STATUS, 2, a.session, &MISSING);
+    let r = exchange(&mut other.s, V, STATUS, 2, a.session, &status(A));
     assert_eq!(r.code, UNAUTHORIZED);
     closed(&mut other.s);
-    a.call(STATUS, &MISSING, NOT_FOUND);
-    let r = exchange(&mut a.s, V, STATUS, a.seq, a.session, &MISSING);
+    a.call(STATUS, &status(A), DISABLED);
+    let r = exchange(&mut a.s, V, STATUS, a.seq, a.session, &status(A));
     assert_eq!(r.code, REPLAY);
     closed(&mut a.s);
     let mut new = Client::new(&t.0, &creds, A);
-    let r = exchange(&mut new.s, V, STATUS, 2, a.session, &MISSING);
+    let r = exchange(&mut new.s, V, STATUS, 2, a.session, &status(A));
     assert_eq!(r.code, UNAUTHORIZED);
     closed(&mut new.s);
     let mut bad = connect(&t.0);
@@ -420,7 +387,7 @@ fn session_replay_disconnect_version_and_strict_payloads() {
     assert_eq!(r.code, VERSION);
     closed(&mut bad);
     let mut b = Client::new(&t.0, &creds, A);
-    let r = exchange(&mut b.s, 2, STATUS, 2, b.session, &MISSING);
+    let r = exchange(&mut b.s, 2, STATUS, 2, b.session, &status(A));
     assert_eq!(r.code, VERSION);
     closed(&mut b.s);
     let mut malformed = task();
@@ -481,16 +448,16 @@ fn rejected_boot(dir: &Path, request: &[u8]) {
 fn endpoint_exclusion_unsafe_paths_and_stale_socket() {
     let t = Temp::new();
     let (mut daemon, creds) = boot(&t.0);
-    rejected_boot(&t.0, &config(&[(A, 15)]));
-    Client::new(&t.0, &creds, A).call(STATUS, &MISSING, NOT_FOUND);
+    rejected_boot(&t.0, &existing(&APPS));
+    Client::new(&t.0, &creds, A).call(STATUS, &status(A), DISABLED);
     shutdown(&t.0, &creds, &mut daemon);
 
     let stale = UnixListener::bind(t.0.join("execution.sock")).unwrap();
     // Even a socket owned by another live process must never be unlinked.
-    rejected_boot(&t.0, &config(&[(A, 15)]));
+    rejected_boot(&t.0, &existing(&APPS));
     assert!(t.0.join("execution.sock").exists());
     drop(stale);
-    rejected_boot(&t.0, &config(&[(A, 15)]));
+    rejected_boot(&t.0, &existing(&APPS));
     assert!(fs::symlink_metadata(t.0.join("execution.sock"))
         .unwrap()
         .file_type()
@@ -498,21 +465,21 @@ fn endpoint_exclusion_unsafe_paths_and_stale_socket() {
     fs::remove_file(t.0.join("execution.sock")).unwrap();
 
     fs::set_permissions(&t.0, fs::Permissions::from_mode(0o755)).unwrap();
-    rejected_boot(&t.0, &config(&[(A, 15)]));
+    rejected_boot(&t.0, &existing(&APPS));
     fs::set_permissions(&t.0, fs::Permissions::from_mode(0o700)).unwrap();
     let link = t.0.join("alias");
     symlink(&t.0, &link).unwrap();
-    rejected_boot(&link, &config(&[(A, 15)]));
+    rejected_boot(&link, &existing(&APPS));
     fs::remove_file(&link).unwrap();
     fs::remove_file(t.0.join("server.lock")).unwrap();
     let victim = t.0.join("victim");
     fs::write(&victim, b"untouched").unwrap();
     symlink(&victim, t.0.join("server.lock")).unwrap();
-    rejected_boot(&t.0, &config(&[(A, 15)]));
+    rejected_boot(&t.0, &existing(&APPS));
     assert_eq!(fs::read(victim).unwrap(), b"untouched");
     fs::remove_file(t.0.join("server.lock")).unwrap();
     symlink(t.0.join("victim"), t.0.join("execution.sock")).unwrap();
-    rejected_boot(&t.0, &config(&[(A, 15)]));
+    rejected_boot(&t.0, &existing(&APPS));
     assert!(fs::symlink_metadata(t.0.join("execution.sock"))
         .unwrap()
         .file_type()
@@ -528,7 +495,7 @@ fn bad_bootstrap_is_closed_and_restart_after_crash_requires_owner_cleanup() {
         config(&[]),
         config(&[(ADMIN, 15)]),
         config(&[(A, 0)]),
-        config(&[(A, 16)]),
+        config(&[(A, 64)]),
         config(&[(A, 15), (A, 2)]),
         trailing,
         vec![0, 2, 1],
@@ -539,7 +506,7 @@ fn bad_bootstrap_is_closed_and_restart_after_crash_requires_owner_cleanup() {
     let (mut daemon, creds) = boot(&t.0);
     daemon.0.kill().unwrap();
     assert!(!daemon.wait().success());
-    rejected_boot(&t.0, &config(&[(A, 15)]));
+    rejected_boot(&t.0, &existing(&APPS));
     assert!(t.0.join("execution.sock").exists());
     // Explicit owner action after independently observing the original process exit.
     fs::remove_file(t.0.join("execution.sock")).unwrap();
@@ -585,8 +552,8 @@ fn client_subprocess() {
     let mut go = [0; 1];
     owner.read_exact(&mut go).unwrap();
     assert_eq!(go, [1]);
-    let status = exchange(&mut s, V, STATUS, 2, r.session, &MISSING);
-    owner.write_all(&status.code.to_be_bytes()).unwrap();
+    let result = exchange(&mut s, V, STATUS, 2, r.session, &status(app));
+    owner.write_all(&result.code.to_be_bytes()).unwrap();
 }
 
 fn app_process(dir: &Path, app: [u8; 16], cap: &[u8; 32]) -> (Daemon, UnixStream) {
@@ -638,7 +605,7 @@ fn distinct_client_processes() {
     a_owner.write_all(&[1]).unwrap();
     b_owner.write_all(&[1]).unwrap();
     assert_eq!(subprocess_code(&mut a_owner), UNAUTHORIZED);
-    assert_eq!(subprocess_code(&mut b_owner), NOT_FOUND);
+    assert_eq!(subprocess_code(&mut b_owner), DISABLED);
     assert!(a.wait().success());
     assert!(b.wait().success());
     shutdown(&t.0, &creds, &mut server);
@@ -654,7 +621,7 @@ fn connection_limit_and_slot_recovery() {
     drop(clients.pop());
     // Closing a client releases its slot after the bounded accept loop reaps it.
     thread::sleep(Duration::from_millis(100));
-    Client::new(&t.0, &creds, A).call(STATUS, &MISSING, NOT_FOUND);
+    Client::new(&t.0, &creds, A).call(STATUS, &status(A), DISABLED);
     drop(clients);
     thread::sleep(Duration::from_millis(100));
     shutdown(&t.0, &creds, &mut daemon);
@@ -686,16 +653,17 @@ fn darwin_acl_grants_rejected_even_with_private_mode() {
         fs::metadata(&t.0).unwrap().permissions().mode() & 0o7777,
         0o700
     );
-    rejected_boot(&t.0, &config(&[(A, 15)]));
-    rejected_boot(&nested, &config(&[(A, 15)]));
+    rejected_boot(&t.0, &config(&APPS));
+    rejected_boot(&nested, &config(&APPS));
     assert!(!t.0.join("execution.sock").exists());
     assert!(!nested.join("execution.sock").exists());
     clear_acl(&t.0);
+    fs::remove_dir(&nested).unwrap();
+    let (mut initial, creds) = boot(&t.0);
+    shutdown(&t.0, &creds, &mut initial);
     let lock = t.0.join("server.lock");
-    fs::write(&lock, []).unwrap();
-    fs::set_permissions(&lock, fs::Permissions::from_mode(0o600)).unwrap();
     set_acl(&lock);
-    rejected_boot(&t.0, &config(&[(A, 15)]));
+    rejected_boot(&t.0, &existing(&APPS));
     clear_acl(&lock);
     // A deny-only ACL (common on macOS home directories) is safe, but
     // must not hide an allow entry at a later position.
@@ -713,6 +681,6 @@ fn darwin_acl_grants_rejected_even_with_private_mode() {
         .status()
         .unwrap()
         .success());
-    rejected_boot(&t.0, &config(&[(A, 15)]));
+    rejected_boot(&t.0, &existing(&APPS));
     clear_acl(&t.0);
 }

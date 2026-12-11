@@ -5,6 +5,8 @@ use crate::{
     ipc::{self, Code},
     platform,
 };
+use loxi_core as core;
+use loxi_worker_sdk::InvocationHistory;
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, OpenOptions},
@@ -22,13 +24,33 @@ pub const MANIFEST: &str = "custody.manifest";
 pub const STATE: &str = "custody.state";
 pub const PENDING: &str = "custody.pending";
 pub const MAX_APPS: usize = 16;
-pub const MAX_BYTES: usize = 4096;
+// A single bounded pending IPC body plus the local journal envelope. Never
+// allocate a Core frame larger than Core's own canonical limit.
+pub const MAX_BYTES: usize = core::MAX_FRAME_BYTES + 8192;
 pub const SCOPES: u8 = 0x3f;
-const M_MAGIC: &[u8; 8] = b"LXCMAN01";
-const S_MAGIC: &[u8; 8] = b"LXCSTA01";
+const M_MAGIC: &[u8; 8] = b"LXCNMAN1";
+const S_MAGIC: &[u8; 8] = b"LXCNSTA1";
+const OWNER_BYTES: usize = 42; // exact canonical Owner record
+const APP_BYTES: usize = 16 + OWNER_BYTES + 16 + 1;
 
 fn invalid() -> io::Error {
     io::ErrorKind::InvalidData.into()
+}
+
+fn canonical<T: core::Canonical>(bytes: &[u8]) -> io::Result<T> {
+    let value = core::decode::<T>(bytes).map_err(|_| invalid())?;
+    if core::encode(&value).map_err(|_| invalid())? != bytes {
+        return Err(invalid());
+    }
+    Ok(value)
+}
+
+fn put_frame<T: core::Canonical>(out: &mut Vec<u8>, value: &T) -> io::Result<()> {
+    let bytes = core::encode(value).map_err(|_| invalid())?;
+    let len = u32::try_from(bytes.len()).map_err(|_| invalid())?;
+    out.extend(len.to_be_bytes());
+    out.extend(bytes);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -76,7 +98,7 @@ mod tests {
             let mut a = Client::new(&t.0, &c, A);
             send(
                 &mut a.s,
-                2,
+                WIRE,
                 CLAIM,
                 2,
                 a.session,
@@ -124,7 +146,7 @@ mod tests {
         let t = Temp::new();
         let (mut p, c) = boot(daemon(&t.0, Some("before-ack")), &config(true));
         let mut admin = Client::new(&t.0, &c, ADMIN);
-        send(&mut admin.s, 2, REVOKE, 2, admin.session, &A);
+        send(&mut admin.s, WIRE, REVOKE, 2, admin.session, &A);
         closed(&mut admin.s);
         assert_eq!(p.wait().signal(), Some(libc::SIGKILL));
         clear_stale(&t.0);
@@ -156,6 +178,15 @@ fn unseal(b: &[u8]) -> io::Result<&[u8]> {
 }
 struct Reader<'a>(&'a [u8]);
 impl Reader<'_> {
+    fn frame<T: core::Canonical>(&mut self) -> io::Result<T> {
+        let n = u32::from_be_bytes(self.take()?) as usize;
+        if n == 0 || n > core::MAX_FRAME_BYTES || n > self.0.len() {
+            return Err(invalid());
+        }
+        let (bytes, tail) = self.0.split_at(n);
+        self.0 = tail;
+        canonical(bytes)
+    }
     fn take<const N: usize>(&mut self) -> io::Result<[u8; N]> {
         if self.0.len() < N {
             return Err(invalid());
@@ -226,7 +257,7 @@ impl ProcessIdentity {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppPolicy {
     pub app: Id,
-    pub owner: Id,
+    pub owner: core::Owner,
     pub alias: Id,
     pub scopes: u8,
 }
@@ -238,6 +269,7 @@ pub struct Policy {
     pub atom: Id,
     pub generation: u64,
     pub apps: Vec<AppPolicy>,
+    pub provider: core::ProviderPolicy,
 }
 impl Policy {
     fn read(r: &mut Reader) -> io::Result<Self> {
@@ -255,7 +287,7 @@ impl Policy {
         for _ in 0..count {
             let a = AppPolicy {
                 app: r.id()?,
-                owner: r.id()?,
+                owner: canonical(&r.take::<OWNER_BYTES>()?)?,
                 alias: r.id()?,
                 scopes: r.byte()?,
             };
@@ -267,16 +299,26 @@ impl Policy {
             }
             apps.push(a);
         }
-        Ok(Self {
+        let provider = r.frame::<core::ProviderPolicy>()?;
+        let p = Self {
             provision,
             store,
             host,
             atom,
             generation,
             apps,
-        })
+            provider,
+        };
+        if p.provider.host != core::HostId(p.host)
+            || p.provider.generation != p.generation
+            || p.provider.base_policy_digest != core::Digest(digest(&p.base_bytes()?))
+        {
+            return Err(invalid());
+        }
+        Ok(p)
     }
-    fn encode(&self, b: &mut Vec<u8>) {
+    fn base_bytes(&self) -> io::Result<Vec<u8>> {
+        let mut b = Vec::new();
         b.extend(self.provision);
         b.extend(self.store);
         b.extend(self.host);
@@ -285,15 +327,19 @@ impl Policy {
         b.push(self.apps.len() as u8);
         for a in &self.apps {
             b.extend(a.app);
-            b.extend(a.owner);
+            let owner = core::encode(&a.owner).map_err(|_| invalid())?;
+            if owner.len() != OWNER_BYTES {
+                return Err(invalid());
+            }
+            b.extend(owner);
             b.extend(a.alias);
             b.push(a.scopes);
         }
+        Ok(b)
     }
-    pub fn bootstrap(s: &mut UnixStream, until: Instant) -> io::Result<(bool, Self)> {
-        let parsed = Self::bootstrap_prefix(s, until)?;
-        ipc::expect_eof(s, until)?;
-        Ok(parsed)
+    fn encode(&self, b: &mut Vec<u8>) -> io::Result<()> {
+        b.extend(self.base_bytes()?);
+        put_frame(b, &self.provider)
     }
     pub fn bootstrap_prefix(s: &mut UnixStream, until: Instant) -> io::Result<(bool, Self)> {
         // mode + exact immutable policy, including expected provisioning/store IDs.
@@ -309,8 +355,18 @@ impl Policy {
             return Err(invalid());
         }
         let mut buf = fixed[1..].to_vec();
-        buf.resize(73 + 49 * count, 0);
+        buf.resize(73 + APP_BYTES * count, 0);
         ipc::read_exact(s, &mut buf[73..], until)?;
+        let mut prefix = [0; 4];
+        ipc::read_exact(s, &mut prefix, until)?;
+        let n = u32::from_be_bytes(prefix) as usize;
+        if n == 0 || n > core::MAX_FRAME_BYTES {
+            return Err(invalid());
+        }
+        buf.extend(prefix);
+        let start = buf.len();
+        buf.resize(start + n, 0);
+        ipc::read_exact(s, &mut buf[start..], until)?;
         let mut r = Reader(&buf);
         let policy = Self::read(&mut r)?;
         r.done()?;
@@ -320,16 +376,151 @@ impl Policy {
         self.apps.iter().position(|a| &a.app == app)
     }
 }
+
+/// Exact ORIGINAL preimages, never authenticated Grid evidence. The only
+/// writer in this candidate is the existing locally authenticated custody
+/// scope; it retains conservative host-wide exclusion, not a Core Confirmed
+/// charge. It cannot emit roles 6/13/14, a permit, stop proof or receipt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Pending {
+    history: InvocationHistory,
+    profile: core::ProfileIdentity,
+    manifest: core::Manifest,
+    executor: core::ExecutorDescriptor,
+    authorization: core::SignedControl,
+}
+impl Pending {
+    fn read(r: &mut Reader<'_>) -> io::Result<Self> {
+        Ok(Self {
+            history: InvocationHistory {
+                task: r.frame()?,
+                grant: r.frame()?,
+                admission: r.frame()?,
+                hold: r.frame()?,
+                confirm_request: r.frame()?,
+                confirmation: None,
+                intent: None,
+                start: None,
+                barrier: None,
+                settlement_binding: None,
+            },
+            profile: r.frame()?,
+            manifest: r.frame()?,
+            executor: r.frame()?,
+            authorization: r.frame()?,
+        })
+    }
+    fn encode(&self, b: &mut Vec<u8>) -> io::Result<()> {
+        let h = &self.history;
+        let start = b.len();
+        // There is deliberately no codec for an authorized/effected state.
+        if h.confirmation.is_some()
+            || h.intent.is_some()
+            || h.start.is_some()
+            || h.barrier.is_some()
+            || h.settlement_binding.is_some()
+        {
+            return Err(invalid());
+        }
+        put_frame(b, &h.task)?;
+        put_frame(b, &h.grant)?;
+        put_frame(b, &h.admission)?;
+        put_frame(b, &h.hold)?;
+        put_frame(b, &h.confirm_request)?;
+        put_frame(b, &self.profile)?;
+        put_frame(b, &self.manifest)?;
+        put_frame(b, &self.executor)?;
+        put_frame(b, &self.authorization)?;
+        if b.len() - start + 8 + 16 > core::MAX_FRAME_BYTES {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+    fn validate(&self, p: &Policy) -> io::Result<()> {
+        let h = &self.history;
+        h.validate().map_err(|_| invalid())?;
+        let a = &h.admission.body;
+        let placement = &a.placement;
+        let req = &h.task.requirement;
+        self.authorization.validate().map_err(|_| invalid())?;
+        let core::ControlBody::ExecutionAuthorization(auth) = &self.authorization.message.body
+        else {
+            return Err(invalid());
+        };
+        let now = h.confirm_request.message.context.validity.issued_ms;
+        let deadline = a.dispatch_deadline_ms;
+        let rule = p
+            .provider
+            .bind(
+                a,
+                &h.task,
+                &self.profile,
+                &self.manifest,
+                &self.executor,
+                auth,
+            )
+            .map_err(|_| invalid())?;
+        let guarantees =
+            core::effective_guarantees(&self.profile, rule, auth, &req.policy.duration)
+                .map_err(|_| invalid())?;
+        self.executor
+            .bind_profile(&self.profile, now, deadline)
+            .map_err(|_| invalid())?;
+        self.executor
+            .bind_guarantees(&guarantees, now, deadline)
+            .map_err(|_| invalid())?;
+        auth.binds_claim(&a.resources).map_err(|_| invalid())?;
+        auth.validity.live(now, 0).map_err(|_| invalid())?;
+        self.authorization
+            .message
+            .context
+            .validity
+            .live(now, 0)
+            .map_err(|_| invalid())?;
+        if placement.host != core::HostId(p.host)
+            || placement.grid != auth.grid
+            || placement.authority_epoch != auth.authority_epoch
+            || placement.worker != auth.worker
+            || placement.registry_rev != auth.registry_rev
+            || placement.inventory_digest != auth.inventory_digest
+            || placement.topology_digest != auth.topology_digest
+            || placement.provision_digest != auth.provision_digest
+            || a.policy_digest != auth.domain_policy_digest
+            || placement.manifest_digest != core::digest(&self.manifest).map_err(|_| invalid())?
+            || placement.manifest_digest != auth.manifest_digest
+            || placement.descriptor_digest != core::digest(&self.executor).map_err(|_| invalid())?
+            || placement.descriptor_digest != auth.descriptor_digest
+            || placement.authorization_digest != core::digest(auth).map_err(|_| invalid())?
+            || h.grant.body.context.policy_generation != a.context.policy_generation
+            || deadline > req.start_window.expires_ms
+            || deadline > auth.validity.expires_ms
+            || deadline > self.authorization.message.context.validity.expires_ms
+            || !auth
+                .bounds
+                .within(&self.profile.bounds)
+                .map_err(|_| invalid())?
+            || !req
+                .resources
+                .satisfied_by(&a.resources)
+                .map_err(|_| invalid())?
+            || !self
+                .profile
+                .bounds
+                .satisfied_by(&a.resources)
+                .map_err(|_| invalid())?
+            || !req.capability_match(&self.profile.capabilities)
+            || a.capabilities != self.profile.capabilities
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Intent {
     app: Id,
-    owner: Id,
     alias: Id,
-    job: Id,
-    intent: Id,
-    host: Id,
-    atom: Id,
-    generation: u64,
+    pending: Pending,
     original: ProcessIdentity,
     quarantined: bool,
 }
@@ -369,13 +560,15 @@ impl State {
             Some(i) => {
                 let idx = p.index(&i.app).ok_or_else(invalid)?;
                 let a = &p.apps[idx];
-                if i.owner != a.owner
+                i.pending.validate(p)?;
+                let expected = i.pending.history.hold.placement.expected_custody_rev;
+                let owner_revoked = self.revoked & (1 << idx) != 0;
+                if i.pending.history.task.key.owner != a.owner
                     || i.alias != a.alias
-                    || i.host != p.host
-                    || i.atom != p.atom
-                    || i.generation != p.generation
-                    || i.job == ipc::ZERO
-                    || i.intent == ipc::ZERO
+                    // The original CAS must be reachable before this intent:
+                    // revokes preceding it cannot include the owning app.
+                    || expected > base - u64::from(owner_revoked)
+                    || expected >= self.revision
                     || !i.original.valid()
                     || i.original.uid != uid
                     || a.scopes & 16 == 0
@@ -386,14 +579,17 @@ impl State {
                 // 1 = intent without runner; 2 = quarantined. No terminal/release
                 // discriminator is accepted in E2. ID can never be evicted.
                 b.push(if i.quarantined { 2 } else { 1 });
-                for id in [i.app, i.owner, i.alias, i.job, i.intent, i.host, i.atom] {
-                    b.extend(id);
-                }
-                b.extend(i.generation.to_be_bytes());
+                b.extend(i.app);
+                b.extend(i.alias);
+                i.pending.encode(&mut b)?;
                 i.original.encode(&mut b);
             }
         }
-        Ok(seal(b))
+        let bytes = seal(b);
+        if bytes.len() > MAX_BYTES {
+            return Err(invalid());
+        }
+        Ok(bytes)
     }
     fn decode(bytes: &[u8], manifest: &[u8], p: &Policy, uid: u32) -> io::Result<Self> {
         let mut r = Reader(unseal(bytes)?);
@@ -406,13 +602,8 @@ impl State {
             0 => None,
             t @ (1 | 2) => Some(Intent {
                 app: r.id()?,
-                owner: r.id()?,
                 alias: r.id()?,
-                job: r.id()?,
-                intent: r.id()?,
-                host: r.id()?,
-                atom: r.id()?,
-                generation: r.u64()?,
+                pending: Pending::read(&mut r)?,
                 original: ProcessIdentity::read(&mut r)?,
                 quarantined: t == 2,
             }),
@@ -507,9 +698,9 @@ fn checkpoint(point: &str, name: &str) {
         platform::test_crash_now();
     }
 }
-fn manifest_bytes(root: &Root, p: &Policy) -> Vec<u8> {
+fn manifest_bytes(root: &Root, p: &Policy) -> io::Result<Vec<u8>> {
     let mut b = M_MAGIC.to_vec();
-    p.encode(&mut b);
+    p.encode(&mut b)?;
     for v in [
         root.identity.dev(),
         root.identity.ino(),
@@ -519,12 +710,12 @@ fn manifest_bytes(root: &Root, p: &Policy) -> Vec<u8> {
         b.extend(v.to_be_bytes());
     }
     b.extend(root.uid.to_be_bytes());
-    seal(b)
+    Ok(seal(b))
 }
 impl Store {
     pub fn open(root: Arc<Root>, virgin: bool, policy: Policy) -> io::Result<Self> {
         let original = platform::daemon_identity(root.uid)?;
-        let expected = manifest_bytes(&root, &policy);
+        let expected = manifest_bytes(&root, &policy)?;
         absent(&root.path.join(PENDING))?;
         if virgin {
             absent(&root.path.join(MANIFEST))?;
@@ -587,6 +778,20 @@ impl Store {
     }
     pub fn policy(&self) -> &Policy {
         &self.policy
+    }
+    pub fn owns_task(&self, app: &Id, task: &core::TaskRequest) -> bool {
+        self.policy
+            .index(app)
+            .is_some_and(|idx| !self.revoked(idx) && self.policy.apps[idx].owner == task.key.owner)
+    }
+    pub fn owns_correlation(&self, app: &Id, c: &core::LeaseCorrelation) -> bool {
+        // A structural owner match is only sufficient to return Disabled,
+        // never to assert existence, authorize control, or sign a proof.
+        c.placement.host == core::HostId(self.policy.host)
+            && self
+                .policy
+                .index(app)
+                .is_some_and(|idx| !self.revoked(idx) && self.policy.apps[idx].owner == c.key.owner)
     }
     // Read-only under the same authority gate as Store::check.
     pub(crate) fn inventory_binding(&self) -> ([u8; 32], u64, u8) {
@@ -678,34 +883,25 @@ impl Store {
         if op == ipc::CUSTODY_STATUS && body.is_empty() {
             return Ok((Code::Ok, self.state.revision.to_be_bytes().to_vec()));
         }
-        let expected_len = if op == ipc::CUSTODY_INTENT { 56 } else { 48 };
-        if body.len() != expected_len {
-            return Ok((Code::Invalid, vec![]));
-        }
-        let mut r = Reader(body);
-        let expected = if op == ipc::CUSTODY_INTENT {
-            Some(r.u64()?)
-        } else {
-            None
-        };
-        let alias: Id = r.take()?;
-        let job: Id = r.take()?;
-        let intent: Id = r.take()?;
-        r.done()?;
-        if alias != a.alias {
-            return Ok((Code::Unauthorized, vec![]));
-        }
-        if job == ipc::ZERO || intent == ipc::ZERO {
-            return Ok((Code::Invalid, vec![]));
-        }
         if op == ipc::CUSTODY_STATUS {
+            let parsed = (|| {
+                let mut r = Reader(body);
+                let alias = r.id()?;
+                let c = r.frame::<core::LeaseCorrelation>()?;
+                r.done()?;
+                Ok::<_, io::Error>((alias, c))
+            })();
+            let Ok((alias, c)) = parsed else {
+                return Ok((Code::Invalid, vec![]));
+            };
+            if alias != a.alias || !self.owns_correlation(&app, &c) {
+                return Ok((Code::Unauthorized, vec![]));
+            }
             return Ok(match &self.state.intent {
                 Some(i)
                     if i.app == app
-                        && i.owner == a.owner
                         && i.alias == alias
-                        && i.job == job
-                        && i.intent == intent =>
+                        && i.pending.history.correlation().map_err(|_| invalid())? == c =>
                 {
                     (
                         if i.quarantined {
@@ -719,25 +915,48 @@ impl Store {
                 _ => (Code::NotFound, vec![]),
             });
         }
-        if expected != Some(self.state.revision) {
+        if op != ipc::CUSTODY_INTENT {
+            return Ok((Code::Invalid, vec![]));
+        }
+        let parsed = (|| {
+            let mut r = Reader(body);
+            let expected = r.u64()?;
+            let alias = r.id()?;
+            let pending = Pending::read(&mut r)?;
+            r.done()?;
+            Ok::<_, io::Error>((expected, alias, pending))
+        })();
+        let Ok((expected, alias, pending)) = parsed else {
+            return Ok((Code::Invalid, vec![]));
+        };
+        if alias != a.alias || !self.owns_task(&app, &pending.history.task) {
+            return Ok((Code::Unauthorized, vec![]));
+        }
+        if pending.validate(&self.policy).is_err() {
+            return Ok((Code::Invalid, vec![]));
+        }
+        if expected != self.state.revision
+            || pending.history.hold.placement.expected_custody_rev != expected
+        {
             return Ok((Code::Stale, vec![]));
         }
         if let Some(i) = &self.state.intent {
-            if i.intent == intent || (i.owner == a.owner && i.job == job) {
+            let old = core::WorkerInvocationKey::from_hold(&i.pending.history.hold)
+                .map_err(|_| invalid())?;
+            let new = core::WorkerInvocationKey::from_hold(&pending.history.hold)
+                .map_err(|_| invalid())?;
+            if old.key == new.key || old.invocation == new.invocation || old.lease == new.lease {
                 return Ok((Code::Conflict, vec![]));
             }
+            // No second exclusion, irrespective of the proposed fence,
+            // duration, resources, domain or apparent time remaining.
             return Ok((Code::Busy, vec![]));
         }
         let mut next = self.state.clone();
         next.intent = Some(Intent {
             app,
-            owner: a.owner,
             alias,
-            job,
-            intent,
-            host: self.policy.host,
-            atom: self.policy.atom,
-            generation: self.policy.generation,
+            pending,
             original: self.original.clone(),
             quarantined: false,
         });

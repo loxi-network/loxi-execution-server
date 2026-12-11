@@ -1,60 +1,97 @@
 # loxi-execution-server
-Domain-neutral native Loxi Execution Server.
+Domain-neutral native Loxi Execution Server — C6 contractual alignment (LOXI-75).
 
-LOXI-66 E1 / LOXI-67 E2 pilot: one private macOS daemon with authenticated
-Unix IPC, explicit owner bootstrap and shutdown, separate per-app and admin
-capabilities, and durable cooperative physical custody. Execution remains
-disabled; E2 records exclusion intent but neither starts a runner nor
-releases an intent. E3 must supply verified original-process cessation.
+One private macOS daemon, one authenticated Unix IPC protocol, one durable
+custody store. The existing E1 IPC, E2 cooperative host-wide exclusion and
+E5 observation boundaries remain, adapted to the current Core and Worker SDK.
+There is no runtime, launch permit, signed Node confirmation or release path.
+**START remains ExecutionDisabled; reservable capacity is Unknown.**
 
-- [Approved E1 ADR](docs/ADR-0001-E1.md)
-- [E1 IPC protocol, bootstrap and lifecycle](docs/IPC-V1.md)
-- [Approved E2 ADR](docs/ADR-0002-E2.md)
-- [E2 custody and IPC V2](docs/CUSTODY-V1.md)
+- [Current IPC and bootstrap](docs/IPC-V1.md)
+- [Current custody and exact preimages](docs/CUSTODY-V1.md)
+- [Native observation](docs/OBSERVATION-V1.md)
+- [Authenticated inventory projection](docs/INVENTORY-V1.md)
 
-The daemon is started by a trusted owner supervisor with a private canonical
-0700 directory argument and connected inherited Unix stream FD 3. It is not a
-standalone CLI execution tool or an installer. The supervisor supplies the
-allowlist and receives fresh credentials via FD 3; it must protect distribution.
+The ADR-0001/0002/0003-A/0003-B files retain the historical approved pilot
+evidence. For the current contract the normative LOXI-75 duration ADR and
+technical corrections/residuals, revocation clarification, R4 and compatible
+R3 clauses, and the owner's preproduction/incremental policies prevail.
+There are no legacy operational modes or journal conversions.
 
-Version 2 requires explicit virgin provisioning or open-existing using the
-owner's exact durable identity and policy. A provisioned E2 root refuses V1;
-the compatibility mode on separate E1 roots has no custody authority.
-E2 conservatively maps every authorized alias to the same host-wide atom.
-It does not claim measured capacity, antirollback against a dishonest
-owner, independent hardware attestation or isolation of external processes.
+## Contract and authority
 
-## Reproduce E1 and E2 tests
+Core is pinned to `438486424682d558ef21d7c5b81b175b64a5f6d4` (tree
+`15400f9367ad2cc5ec02dd6683c8fbb0e3850e7f`). Worker SDK is pinned to
+`3fe9810dcebd066373d7c30b5eb081675816eaab` (tree
+`195c5586f2e0b2825cc4b7f5a1e7f8cd7e6c8af0`) specifically for the
+structural `InvocationHistory` validation, not a second store or an
+operating Worker. No production Grid/Architect dependency is needed.
+The local owner config commits the exact base app/host/atom policy into
+Core ProviderPolicy; the separate observation overlay is display consent
+only. The local custody scope can retain one exclusive pending intent
+with exact Core preimages, under the existing private IPC authority.
+This is NOT authenticated Grid admission, a confirmed N charge, or
+a claim on measured/enforceable resources. No report/registration
+or capacity is issued from it. The supplied wrappers are untrusted
+structural inputs; the daemon never signs or treats them as authority.
 
-With Rust 1.88, the exact Git dependency and all locked crates already present
-in a private Cargo cache, use a dedicated initially absent ignored target:
+The signed original duration/continuation and dispatch deadline are
+bound structurally; long and unbounded requested work is representable.
+The deadline and optional cap are distinct. Expiry, missing history,
+IPC cancellation, revocation, result, loss of connection or daemon
+restart cannot release the local exclusion. The physical gate,
+first-effect acceptance, dual-clock runtime enforcement, actual
+runner continuity and positive cese/no-effect evidence are not implemented.
+
+The daemon is started by a trusted owner supervisor with a canonical
+0700 private directory and inherited connected Unix stream FD 3.
+Only explicitly virgin or exact open-existing provisioning is permitted.
+Earlier discriminators are refused without conversion; an existing
+incompatible root requires a separately reviewed owner decision.
+Do not erase or reprovision a previously used host, restore old snapshots
+or remove the journal. No independent antirollback anchor, isolation
+against external processes, hardware attestation or power-loss guarantee
+is claimed. After actual daemon exit the owner may explicitly remove
+only its stale socket.
+
+## Verification and remaining gates
+
+Use the already installed Rust/Cargo 1.88, exact Git objects and locked
+crates available locally, shared authorized Cargo home, and one bounded
+target in this same checkout. No downloads, worktree or copied cache:
 
 ```sh
-# Point B at the already installed Rust 1.88 toolchain binaries.
-# On the macOS arm64 pilot:
 B="$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin"
+export PATH="$B:$PATH" RUSTC="$B/rustc" RUSTDOC="$B/rustdoc"
+export CARGO_HOME="$(cd ../loxi-orchestrator-contract/target/c2-contract/cargo-home && pwd)"
+export CARGO_TARGET_DIR="$PWD/target/node-duration"
+export CARGO_NET_OFFLINE=true CARGO_BUILD_JOBS=1
+export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
 "$B/rustc" --version
-"$B/cargo" --version
-PATH="$B:$PATH" RUSTC="$B/rustc" RUSTDOC="$B/rustdoc" \
-  CARGO_HOME="$PWD/.local/cargo-home-e2" CARGO_NET_OFFLINE=true \
-  CARGO_BUILD_JOBS=1 CARGO_TARGET_DIR="$PWD/.local/target-e2" \
-  "$B/cargo" test --offline --locked -- --test-threads=1
+"$B/cargo" fmt --all --check
+"$B/cargo" check --all-targets --offline --locked
+"$B/cargo" test --all-targets --offline --locked -- --test-threads=1
+"$B/cargo" doc --no-deps --offline --locked
+"$B/cargo" test --doc --offline --locked
+"$B/cargo" tree --offline --locked -i loxi-core
+git diff --check
 ```
 
-Populate the private ignored Cargo home from an already available offline
-cache before running the command; never fetch missing dependencies, invoke
-rustup synchronization or a version alias.
-Integration tests launch the actual daemon with inherited Unix socketpair,
-use independent wire clients (including distinct application processes) and
-inspect its socket, process and exit. The ignored subprocess entry is
-invoked by the integration test through its own private descriptor. E2 also
-uses a separate test-only executable of the same daemon implementation to
-exercise SIGKILL at real transaction boundaries. Its fault controls are
-not compiled into the production daemon.
-They require macOS. No network access, model download, payment or runner.
-The scope is possession-based IPC authorization and cooperative custody
-under the trusted honest owner, not protection from an arbitrary process
-with same-UID memory or descriptor access, physical power loss or production
-provisioning. After abnormal exit, the owner must confirm the old process
-has stopped before explicitly cleaning only its stale socket. Never delete
-or recreate the custody journal or unlock a held intent.
+Tests use actual private daemon/client processes, real native observation,
+serialized local custody and crash-boundary tests. Core selection and
+signature preimages in contract fixtures are synthetic. These tests
+exercise structural binding, not actual signed authority, execution,
+hardware constraints or long-running processes. Private test-only fault
+hooks are not compiled into the production binary. No network/model,
+runner, payments, or deployment.
+
+Remaining scope: LOXI-49/68/74 require actual single Node custody/N
+integration, enforceable resource evidence, executor/supervisor,
+role6/13/14, opaque invocation permit, effective first-effect gate
+(including data), cap and continuation enforcement, positive stop/no-effect
+and exact settlement. LOXI-51/72/52 require actual registry, authenticated
+control scopes, revocation completeness, report/observation, transport,
+data-plane mediation/quotas and historical result/receipt channels.
+No NodeCustody/InvocationGate/NodeIntegration/NodeDataGate implementation
+is enabled here. No separate authority or scheduler is introduced; no
+global closure is asserted by C6.

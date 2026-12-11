@@ -49,6 +49,9 @@ pub const REVOKE: u8 = 6;
 pub const SHUTDOWN: u8 = 7;
 pub const CLAIM: u8 = 8;
 pub const STATUS: u8 = 9;
+#[path = "contract.rs"]
+mod contract;
+pub use contract::*;
 pub struct Temp(pub PathBuf);
 impl Temp {
     pub fn new() -> Self {
@@ -117,20 +120,7 @@ pub fn spawn(mut cmd: Command) -> (Process, UnixStream) {
     (Process(proc), owner)
 }
 pub fn config(virgin: bool) -> Vec<u8> {
-    let mut b = 2u16.to_be_bytes().to_vec();
-    b.push(if virgin { 1 } else { 2 });
-    for id in [PROVISION, STORE, HOST, ATOM] {
-        b.extend(id)
-    }
-    b.extend(1u64.to_be_bytes());
-    b.push(2);
-    for (app, owner, alias) in [(A, OWNER_A, ALIAS_A), (B, OWNER_B, ALIAS_B)] {
-        b.extend(app);
-        b.extend(owner);
-        b.extend(alias);
-        b.push(0x3f);
-    }
-    b
+    config_for(virgin, &DEFAULT_APPS, acceptance())
 }
 pub struct Credentials {
     pub generation: Id,
@@ -141,9 +131,9 @@ pub fn boot(cmd: Command, request: &[u8]) -> (Process, Credentials) {
     fd.write_all(request).unwrap();
     fd.shutdown(Shutdown::Write).unwrap();
     let mut h = [0; 19];
-    fd.read_exact(&mut h).expect("v2 bootstrap");
-    assert_eq!(&h[..2], &2u16.to_be_bytes());
-    assert!((1..=3).contains(&h[18]));
+    fd.read_exact(&mut h).expect("current bootstrap");
+    assert_eq!(&h[..2], &WIRE.to_be_bytes());
+    assert!((1..=17).contains(&h[18]));
     let mut caps = BTreeMap::new();
     for _ in 0..h[18] {
         let mut row = [0; 48];
@@ -238,9 +228,9 @@ pub struct Client {
 impl Client {
     pub fn new(dir: &Path, creds: &Credentials, app: Id) -> Self {
         let mut s = connect(dir);
-        let r = auth(&mut s, 2, app, &creds.caps[&app]);
+        let r = auth(&mut s, WIRE, app, &creds.caps[&app]);
         assert_eq!(r.code, OK);
-        assert_eq!(r.version, 2);
+        assert_eq!(r.version, WIRE);
         assert_eq!(r.body, creds.generation);
         assert_ne!(r.session, ADMIN);
         Self {
@@ -251,8 +241,8 @@ impl Client {
     }
     pub fn call(&mut self, op: u8, body: &[u8], expected: u16) -> Reply {
         self.seq += 1;
-        let r = exchange(&mut self.s, 2, op, self.seq, self.session, body);
-        assert_eq!(r.version, 2);
+        let r = exchange(&mut self.s, WIRE, op, self.seq, self.session, body);
+        assert_eq!(r.version, WIRE);
         assert_eq!(r.session, self.session);
         assert_eq!(r.code, expected);
         r
@@ -263,14 +253,11 @@ impl Client {
 }
 pub fn key(alias: Id, job: Id, intent: Id) -> Vec<u8> {
     let mut b = alias.to_vec();
-    b.extend(job);
-    b.extend(intent);
+    frame(&mut b, &correlation(alias, job, intent));
     b
 }
 pub fn claim(rev: u64, alias: Id, job: Id, intent: Id) -> Vec<u8> {
-    let mut b = rev.to_be_bytes().to_vec();
-    b.extend(key(alias, job, intent));
-    b
+    default_pending(rev, alias, job, intent).claim(rev, alias)
 }
 pub fn shutdown(dir: &Path, c: &Credentials, p: &mut Process) {
     Client::new(dir, c, ADMIN).call(SHUTDOWN, &[], OK);

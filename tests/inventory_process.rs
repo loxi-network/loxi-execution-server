@@ -19,7 +19,7 @@ fn daemon(dir: &Path) -> Command {
     c
 }
 fn boot3(t: &Temp, virgin: bool) -> (Process, Credentials) {
-    boot_version(daemon(&t.0), &config3(virgin), 3)
+    boot_version(daemon(&t.0), &inventory_config(virgin), WIRE)
 }
 
 #[test]
@@ -40,7 +40,7 @@ fn inventory_client() {
     fd.read_exact(&mut generation).unwrap();
     let mut caps = std::collections::BTreeMap::new();
     caps.insert(app, cap);
-    let mut peer = Peer::new(&dir, &Credentials { generation, caps }, app, 3);
+    let mut peer = Peer::new(&dir, &Credentials { generation, caps }, app, WIRE);
     let b = peer.call(READ, &[], OK);
     fd.write_all(&b).unwrap();
 }
@@ -141,20 +141,20 @@ fn two_apps_native_projection() {
         assert_eq!(limit(&br, id)[11], if id == 2 { 2 } else { 0 });
     }
     for app in [C, ADMIN] {
-        let mut x = Peer::new(&t.0, &c, app, 3);
+        let mut x = Peer::new(&t.0, &c, app, WIRE);
         x.call(READ, &[], DENIED);
         closed(&mut x.s);
     }
     let mut x = connect(&t.0);
-    assert_eq!(auth(&mut x, 3, A, &c.caps[&B]).code, DENIED);
+    assert_eq!(auth(&mut x, WIRE, A, &c.caps[&B]).code, DENIED);
     closed(&mut x);
-    shutdown_version(&t.0, &c, &mut p, 3);
+    shutdown_version(&t.0, &c, &mut p, WIRE);
 }
 
 #[test]
 fn strict_bootstrap_and_versions_no_durable_change() {
-    let valid = config3(true);
-    let n = base(true, 3).len();
+    let valid = inventory_config(true);
+    let n = base(true).len();
     let mut wrong = Vec::new();
     for (offset, value) in [(n, 2), (n + 1, 17), (n + 2 + 16, 128), (n + 2 + 17, 2)] {
         let mut b = valid.clone();
@@ -192,39 +192,37 @@ fn strict_bootstrap_and_versions_no_durable_change() {
     let (mut p, c) = boot3(&t, true);
     let before = fs::read(t.0.join("custody.manifest")).unwrap();
     let old = fs::read(t.0.join("custody.state")).unwrap();
-    let mut a = Peer::new(&t.0, &c, A, 3);
+    let mut a = Peer::new(&t.0, &c, A, WIRE);
     a.call(READ, &[1], INVALID);
     closed(&mut a.s);
-    let mut a = Peer::new(&t.0, &c, A, 3);
+    let mut a = Peer::new(&t.0, &c, A, WIRE);
     a.call(READ, &[], OK);
-    send(&mut a.s, 3, READ, a.seq, a.session, &[]);
+    send(&mut a.s, WIRE, READ, a.seq, a.session, &[]);
     assert_eq!(receive(&mut a.s).code, REPLAY);
     closed(&mut a.s);
-    let mut a = Peer::new(&t.0, &c, A, 3);
+    let mut a = Peer::new(&t.0, &c, A, WIRE);
     send(&mut a.s, 2, READ, 2, a.session, &[]);
     let r = receive(&mut a.s);
     assert_eq!(r.code, VERSION);
     assert!(r.body.is_empty());
     closed(&mut a.s);
-    let mut a = Peer::new(&t.0, &c, A, 3);
-    send(&mut a.s, 3, READ, 2, [9; 16], &[]);
+    let mut a = Peer::new(&t.0, &c, A, WIRE);
+    send(&mut a.s, WIRE, READ, 2, [9; 16], &[]);
     assert_eq!(receive(&mut a.s).code, DENIED);
     closed(&mut a.s);
     let mut x = connect(&t.0);
     assert_eq!(auth(&mut x, 2, A, &c.caps[&A]).code, VERSION);
     closed(&mut x);
-    shutdown_version(&t.0, &c, &mut p, 3);
+    shutdown_version(&t.0, &c, &mut p, WIRE);
     assert_eq!(fs::read(t.0.join("custody.state")).unwrap(), old);
     assert_eq!(fs::read(t.0.join("custody.manifest")).unwrap(), before);
     let mut v1 = vec![0, 1, 1];
     v1.extend(A);
     v1.push(15);
     reject(daemon(&t.0), &v1);
-    let (mut p, c) = boot_version(daemon(&t.0), &base(false, 2), 2);
-    let mut a = Peer::new(&t.0, &c, A, 2);
-    a.call(READ, &[], INVALID);
-    closed(&mut a.s);
-    shutdown_version(&t.0, &c, &mut p, 2);
+    let mut old_protocol = inventory_config(false);
+    old_protocol[..2].copy_from_slice(&2u16.to_be_bytes());
+    reject(daemon(&t.0), &old_protocol);
     assert_eq!(fs::read(t.0.join("custody.state")).unwrap(), old);
     assert_eq!(fs::read(t.0.join("custody.manifest")).unwrap(), before);
 }
@@ -233,30 +231,30 @@ fn strict_bootstrap_and_versions_no_durable_change() {
 fn hold_restart_revoke_and_poison() {
     let t = Temp::new();
     let (mut p, c) = boot3(&t, true);
-    let mut a = Peer::new(&t.0, &c, A, 3);
+    let mut a = Peer::new(&t.0, &c, A, WIRE);
     a.call(CLAIM, &claim(1, ALIAS_A, JOB, INTENT), OK);
     let b = a.call(READ, &[], OK);
     assert_eq!(b[119], 2);
     assert_eq!(u64_at(&b, 120), 2);
-    Peer::new(&t.0, &c, ADMIN, 3).call(REVOKE, &A, OK);
+    Peer::new(&t.0, &c, ADMIN, WIRE).call(REVOKE, &A, OK);
     a.call(READ, &[], DENIED);
     closed(&mut a.s);
-    let mut b = Peer::new(&t.0, &c, B, 3);
+    let mut b = Peer::new(&t.0, &c, B, WIRE);
     let v = b.call(READ, &[], OK);
     assert_eq!(&v[55..128], &[0; 73]);
     b.call(CLAIM, &claim(3, ALIAS_B, JOB_B, INTENT_B), BUSY);
     drop(b);
-    shutdown_version(&t.0, &c, &mut p, 3);
-    let mut req = config3(false);
-    let second_mask = base(false, 3).len() + 2 + 35 + 16;
+    shutdown_version(&t.0, &c, &mut p, WIRE);
+    let mut req = inventory_config(false);
+    let second_mask = base(false).len() + 2 + 35 + 16;
     req[second_mask] = 2 | 8 | 16;
-    let (mut p, fresh) = boot_version(daemon(&t.0), &req, 3);
+    let (mut p, fresh) = boot_version(daemon(&t.0), &req, WIRE);
     assert_ne!(c.generation, fresh.generation);
     assert!(!fresh.caps.contains_key(&A));
     let mut x = connect(&t.0);
-    assert_eq!(auth(&mut x, 3, A, &c.caps[&A]).code, DENIED);
+    assert_eq!(auth(&mut x, WIRE, A, &c.caps[&A]).code, DENIED);
     closed(&mut x);
-    let mut b = Peer::new(&t.0, &fresh, B, 3);
+    let mut b = Peer::new(&t.0, &fresh, B, WIRE);
     let v = b.call(READ, &[], OK);
     validate_header(&v, fresh.generation, 26);
     assert_eq!(&v[55..71], &HOST);
@@ -271,72 +269,20 @@ fn hold_restart_revoke_and_poison() {
     b.call(READ, &[], UNCERTAIN);
     closed(&mut b.s);
     assert!(!p.wait().success());
-    reject(daemon(&t.0), &config3(false));
+    reject(daemon(&t.0), &inventory_config(false));
     assert_eq!(fs::read(t.0.join("custody.pending")).unwrap(), b"uncertain");
 }
 
-fn canonical_task() -> Vec<u8> {
-    use loxi_core::*;
-    let name = |s| Name::new(s).unwrap();
-    let q = |s| QualifiedId {
-        domain: name("compute"),
-        name: name(s),
-        version: 1,
-    };
-    let profile = ProfileIdentity {
-        schema: q("profile"),
-        artifact: Digest([11; 32]),
-        descriptor: Digest([12; 32]),
-        capabilities: List(vec![q("hash")]),
-    };
-    encode(&TaskRequest {
-        key: IdempotencyKey {
-            domain: name("compute"),
-            owner: Owner {
-                authority: AuthorityId([1; 16]),
-                kind: OwnerKind::Client,
-                subject: OwnerId([6; 16]),
-            },
-            request: RequestId([7; 16]),
-        },
-        requirement: Requirement {
-            operation: q("hash"),
-            profile: profile.reference().unwrap(),
-            required: List(vec![q("hash")]),
-            affinities: List(vec![]),
-            resources: ResourceBounds {
-                minimum: List(vec![ResourceAmount {
-                    kind: ResourceKind::Cpu,
-                    unit: Unit::Millicores,
-                    amount: 1000,
-                }]),
-            },
-            inputs: List(vec![]),
-            parameters: None,
-            window: Validity {
-                issued_ms: 9000,
-                expires_ms: 30000,
-            },
-            policy: ExecutionPolicy {
-                retry: RetryPolicy::Never,
-                payment: PaymentPolicy::FreeOnly,
-                max_runtime_ms: 5000,
-            },
-        },
-    })
-    .unwrap()
-}
-
 #[test]
-fn expiry_and_start_disabled_and_v1_denies_inventory() {
+fn expiry_and_start_disabled_and_old_protocol_denied() {
     let t = Temp::new();
     let (mut p, c) = boot3(&t, true);
-    let mut a = Peer::new(&t.0, &c, A, 3);
+    let mut a = Peer::new(&t.0, &c, A, WIRE);
     a.call(START, &canonical_task(), DISABLED);
     let old = a.call(READ, &[], OK);
     drop(a);
     std::thread::sleep(std::time::Duration::from_millis(5100));
-    let mut a = Peer::new(&t.0, &c, A, 3);
+    let mut a = Peer::new(&t.0, &c, A, WIRE);
     let fresh = a.call(READ, &[], OK);
     assert_eq!(u64_at(&fresh, 18), u64_at(&old, 18) + 1);
     assert!(u64_at(&fresh, 26) >= u64_at(&old, 42));
@@ -352,14 +298,11 @@ fn expiry_and_start_disabled_and_v1_denies_inventory() {
         .lines()
         .any(|l| l.trim().parse::<u32>().ok() == Some(p.0.id())));
     drop(a);
-    shutdown_version(&t.0, &c, &mut p, 3);
+    shutdown_version(&t.0, &c, &mut p, WIRE);
     let t = Temp::new();
     let mut req = vec![0, 1, 1];
     req.extend(A);
     req.push(15);
-    let (mut p, c) = boot_version(daemon(&t.0), &req, 1);
-    let mut a = Peer::new(&t.0, &c, A, 1);
-    a.call(READ, &[], INVALID);
-    closed(&mut a.s);
-    shutdown_version(&t.0, &c, &mut p, 1);
+    reject(daemon(&t.0), &req);
+    assert!(fs::read_dir(&t.0).unwrap().next().is_none());
 }

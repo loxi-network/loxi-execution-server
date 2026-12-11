@@ -35,12 +35,12 @@ fn v1() -> Vec<u8> {
     b.push(15);
     b
 }
-fn native_original(dir: &Path, pid: u32) {
+fn native_original(dir: &Path, pid: u32, alias: Id, job: Id, intent: Id) {
     let b = fs::read(dir.join("custody.state")).unwrap();
-    assert_eq!(b.len(), 243);
-    assert_eq!(&b[..8], b"LXCSTA01");
-    assert_eq!(&b[131..147], &HOST);
-    assert_eq!(&b[147..163], &ATOM);
+    assert_eq!(&b[..8], b"LXCNSTA1");
+    let offset = b.len() - 72;
+    assert_eq!(&b[67..83], &alias);
+    assert_eq!(&b[83..offset], &claim(1, alias, job, intent)[24..]);
     let boot = Command::new("/usr/sbin/sysctl")
         .args(["-n", "kern.bootsessionuuid"])
         .output()
@@ -54,8 +54,11 @@ fn native_original(dir: &Path, pid: u32) {
         .step_by(2)
         .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
         .collect();
-    assert_eq!(&b[171..187], native);
-    assert_eq!(u32::from_be_bytes(b[187..191].try_into().unwrap()), pid);
+    assert_eq!(&b[offset..offset + 16], native);
+    assert_eq!(
+        u32::from_be_bytes(b[offset + 16..offset + 20].try_into().unwrap()),
+        pid
+    );
     // Independent syscall on the daemon from the QA process.
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
     let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
@@ -72,15 +75,15 @@ fn native_original(dir: &Path, pid: u32) {
         size
     );
     assert_eq!(
-        u32::from_be_bytes(b[191..195].try_into().unwrap()),
+        u32::from_be_bytes(b[offset + 20..offset + 24].try_into().unwrap()),
         info.pbi_uid
     );
     assert_eq!(
-        u64::from_be_bytes(b[195..203].try_into().unwrap()),
+        u64::from_be_bytes(b[offset + 24..offset + 32].try_into().unwrap()),
         info.pbi_start_tvsec
     );
     assert_eq!(
-        u64::from_be_bytes(b[203..211].try_into().unwrap()),
+        u64::from_be_bytes(b[offset + 32..offset + 40].try_into().unwrap()),
         info.pbi_start_tvusec
     );
 }
@@ -101,9 +104,9 @@ fn alias_client() {
     fd.read_exact(&mut app).unwrap();
     fd.read_exact(&mut cap).unwrap();
     let mut s = connect(&dir);
-    let r = auth(&mut s, 2, app, &cap);
+    let r = auth(&mut s, WIRE, app, &cap);
     assert_eq!(r.code, OK);
-    let rev = exchange(&mut s, 2, STATUS, 2, r.session, &[]);
+    let rev = exchange(&mut s, WIRE, STATUS, 2, r.session, &[]);
     assert_eq!(rev.code, OK);
     fd.write_all(&rev.body).unwrap();
     let mut go = [0; 1];
@@ -116,7 +119,7 @@ fn alias_client() {
     };
     let res = exchange(
         &mut s,
-        2,
+        WIRE,
         CLAIM,
         3,
         r.session,
@@ -171,7 +174,7 @@ fn alias_race_restart_and_durable_revocation() {
     } else {
         (B, ALIAS_B, JOB_B, INTENT_B, A, ALIAS_A, JOB, INTENT)
     };
-    native_original(&t.0, p.0.id());
+    native_original(&t.0, p.0.id(), wa, wj, wi);
     let mut w = Client::new(&t.0, &c, win);
     let mut l = Client::new(&t.0, &c, lose);
     assert_eq!(w.revision(), 2);
@@ -184,7 +187,11 @@ fn alias_race_restart_and_durable_revocation() {
     foreign.call(STATUS, &key(wa, wj, wi), DENIED);
     closed(&mut foreign.s);
     // No release opcode or E1 cancel can clear a physical intent.
-    w.call(CANCEL, &wi, NOT_FOUND);
+    w.call(
+        CANCEL,
+        &loxi_core::encode(&correlation(wa, wj, wi)).unwrap(),
+        DISABLED,
+    );
     let mut invalid = Client::new(&t.0, &c, win);
     invalid.call(10, &wi, INVALID);
     let ps = Command::new("/bin/ps")
@@ -196,7 +203,8 @@ fn alias_race_restart_and_durable_revocation() {
         .unwrap()
         .lines()
         .any(|l| l.trim().parse::<u32>().ok() == Some(p.0.id())));
-    let original = fs::read(t.0.join("custody.state")).unwrap()[171..211].to_vec();
+    let bytes = fs::read(t.0.join("custody.state")).unwrap();
+    let original = bytes[bytes.len() - 72..bytes.len() - 32].to_vec();
     // A genuine process death plus socket EOF still cannot release.
     p.kill();
     closed(&mut w.s);
@@ -210,10 +218,8 @@ fn alias_race_restart_and_durable_revocation() {
     assert_eq!(w.revision(), 3);
     w.call(STATUS, &key(wa, wj, wi), QUARANTINED);
     l.call(CLAIM, &claim(3, la, lj, li), BUSY);
-    assert_eq!(
-        &fs::read(t.0.join("custody.state")).unwrap()[171..211],
-        &original
-    );
+    let bytes = fs::read(t.0.join("custody.state")).unwrap();
+    assert_eq!(&bytes[bytes.len() - 72..bytes.len() - 32], &original);
     Client::new(&t.0, &c2, ADMIN).call(REVOKE, &win, OK);
     w.call(STATUS, &[], DENIED);
     closed(&mut w.s);
@@ -225,7 +231,7 @@ fn alias_race_restart_and_durable_revocation() {
     assert!(!c3.caps.contains_key(&win));
     assert!(c3.caps.contains_key(&lose));
     let mut revoked = connect(&t.0);
-    assert_eq!(auth(&mut revoked, 2, win, &c2.caps[&win]).code, DENIED);
+    assert_eq!(auth(&mut revoked, WIRE, win, &c2.caps[&win]).code, DENIED);
     closed(&mut revoked);
     let mut l = Client::new(&t.0, &c3, lose);
     assert_eq!(l.revision(), 4);
@@ -239,17 +245,17 @@ fn strict_protocol_policy_and_replay() {
     let (mut p, c) = boot_at(&t, true);
     let mut wrong = connect(&t.0);
     let r = auth(&mut wrong, 1, A, &c.caps[&A]);
-    assert_eq!((r.version, r.code), (2, VERSION));
+    assert_eq!((r.version, r.code), (WIRE, VERSION));
     closed(&mut wrong);
     let mut wrong = connect(&t.0);
-    assert_eq!(auth(&mut wrong, 2, A, &c.caps[&B]).code, DENIED);
+    assert_eq!(auth(&mut wrong, WIRE, A, &c.caps[&B]).code, DENIED);
     closed(&mut wrong);
     let mut admin = Client::new(&t.0, &c, ADMIN);
     admin.call(CLAIM, &claim(1, ALIAS_A, JOB, INTENT), DENIED);
     let mut a = Client::new(&t.0, &c, A);
     a.call(CLAIM, &claim(0, ALIAS_A, JOB, INTENT), STALE);
     a.call(CLAIM, &claim(1, ALIAS_A, JOB, INTENT), OK);
-    let r = exchange(&mut a.s, 2, STATUS, a.seq, a.session, &[]);
+    let r = exchange(&mut a.s, WIRE, STATUS, a.seq, a.session, &[]);
     assert_eq!(r.code, REPLAY);
     closed(&mut a.s);
     let mut a = Client::new(&t.0, &c, A);
@@ -347,71 +353,20 @@ fn unsafe_files_and_live_mutation_fail_closed() {
     fs::write(t.0.join("custody.pending"), b"unknown").unwrap();
     a.call(STATUS, &[], UNCERTAIN);
     closed(&mut a.s); // later authority denied or disconnected.
-    let r = exchange(&mut b.s, 2, STATUS, 2, b.session, &[]);
+    let r = exchange(&mut b.s, WIRE, STATUS, 2, b.session, &[]);
     assert_eq!(r.code, DENIED);
     assert!(!p.wait().success());
     assert_eq!(fs::read(t.0.join("custody.pending")).unwrap(), b"unknown");
     reject_at(&t, &config(false));
 }
 
-fn canonical_task() -> Vec<u8> {
-    use loxi_core::*;
-    let name = |s| Name::new(s).unwrap();
-    let q = |s| QualifiedId {
-        domain: name("compute"),
-        name: name(s),
-        version: 1,
-    };
-    let profile = ProfileIdentity {
-        schema: q("profile"),
-        artifact: Digest([11; 32]),
-        descriptor: Digest([12; 32]),
-        capabilities: List(vec![q("hash")]),
-    };
-    encode(&TaskRequest {
-        key: IdempotencyKey {
-            domain: name("compute"),
-            owner: Owner {
-                authority: AuthorityId([1; 16]),
-                kind: OwnerKind::Client,
-                subject: OwnerId([6; 16]),
-            },
-            request: RequestId([7; 16]),
-        },
-        requirement: Requirement {
-            operation: q("hash"),
-            profile: profile.reference().unwrap(),
-            required: List(vec![q("hash")]),
-            affinities: List(vec![]),
-            resources: ResourceBounds {
-                minimum: List(vec![ResourceAmount {
-                    kind: ResourceKind::Cpu,
-                    unit: Unit::Millicores,
-                    amount: 1000,
-                }]),
-            },
-            inputs: List(vec![]),
-            parameters: None,
-            window: Validity {
-                issued_ms: 9000,
-                expires_ms: 30000,
-            },
-            policy: ExecutionPolicy {
-                retry: RetryPolicy::Never,
-                payment: PaymentPolicy::FreeOnly,
-                max_runtime_ms: 5000,
-            },
-        },
-    })
-    .unwrap()
-}
-
 #[test]
-fn v2_start_disabled_and_scope_revocation_before_restart() {
+fn start_disabled_and_scope_revocation_before_restart() {
     let t = Temp::new();
-    let mut req = config(true);
-    // B has status only, not custody intent nor start.
-    *req.last_mut().unwrap() = 32;
+    // B has custody status only; the exact provider base commitment includes scopes.
+    let entries = [(A, 0x3f), (B, 32), (C, 2)];
+    let mut req = config_for(true, &entries, acceptance());
+    let policy = provider_for(&entries, acceptance());
     let (mut p, c) = boot(daemon(&t.0), &req);
     let mut a = Client::new(&t.0, &c, A);
     let task = canonical_task();
@@ -423,7 +378,20 @@ fn v2_start_disabled_and_scope_revocation_before_restart() {
     let mut b = Client::new(&t.0, &c, B);
     b.call(START, &task, DENIED);
     closed(&mut b.s);
-    a.call(CLAIM, &claim(1, ALIAS_A, JOB, INTENT), OK);
+    a.call(
+        CLAIM,
+        &pending_for(
+            &policy,
+            1,
+            ALIAS_A,
+            JOB,
+            INTENT,
+            terms(),
+            loxi_core::ContinuationMode::OriginalProcessOnly,
+        )
+        .claim(1, ALIAS_A),
+        OK,
+    );
     a.call(START, &task, DISABLED);
     assert_eq!(a.revision(), 2);
     let state = fs::read(t.0.join("custody.state")).unwrap();
@@ -432,7 +400,10 @@ fn v2_start_disabled_and_scope_revocation_before_restart() {
     admin.call(REVOKE, &A, OK);
     let quarantined = fs::read(t.0.join("custody.state")).unwrap();
     assert_eq!(quarantined[50], 2);
-    assert_eq!(&quarantined[51..211], &state[51..211]);
+    assert_eq!(
+        &quarantined[51..quarantined.len() - 32],
+        &state[51..state.len() - 32]
+    );
     a.call(STATUS, &[], DENIED);
     closed(&mut a.s);
     admin.call(REVOKE, &A, OK); // idempotent, no new revision.
@@ -458,9 +429,9 @@ fn provision_policy_root_binding_and_no_downgrade_marker() {
     let mut zero_id = valid.clone();
     zero_id[3..19].fill(0);
     let mut duplicate_app = valid.clone();
-    duplicate_app[125..141].copy_from_slice(&A);
+    duplicate_app[151..167].copy_from_slice(&A);
     let mut invalid_scope = valid.clone();
-    *invalid_scope.last_mut().unwrap() = 64;
+    invalid_scope[150] = 64;
     for invalid in [
         trailing,
         zero_id,
@@ -486,6 +457,362 @@ fn provision_policy_root_binding_and_no_downgrade_marker() {
     reject_at(&t, &config(true));
     assert_eq!(
         fs::read(t.0.join("server.lock")).unwrap(),
+        b"LOXI-NODE-LOCK"
+    );
+}
+
+#[test]
+fn current_preimages_long_and_unbounded_retained_without_execution_or_proof() {
+    use loxi_core::*;
+    for (duration, mode) in [
+        (
+            DurationTerms {
+                estimate_ms: None,
+                max_execution_ms: None,
+            },
+            ContinuationMode::OriginalProcessOnly,
+        ),
+        (
+            DurationTerms {
+                estimate_ms: Some(24 * 3600 * 1000),
+                max_execution_ms: Some(48 * 3600 * 1000),
+            },
+            ContinuationMode::StopOnAuthorityLoss,
+        ),
+    ] {
+        let t = Temp::new();
+        let (mut daemon, creds) = boot_at(&t, true);
+        let policy = provider_for(&DEFAULT_APPS, acceptance());
+        let original = pending_for(&policy, 1, ALIAS_A, JOB, INTENT, duration, mode);
+        let correlation = original.history.correlation().unwrap();
+        let mut query = ALIAS_A.to_vec();
+        frame(&mut query, &correlation);
+        let c = encode(&correlation).unwrap();
+        let mut a = Client::new(&t.0, &creds, A);
+        let empty = fs::read(t.0.join("custody.state")).unwrap();
+        assert!(a.call(STATUS, &query, NOT_FOUND).body.is_empty());
+        assert!(a
+            .call(START, &encode(&original.history.task).unwrap(), DISABLED)
+            .body
+            .is_empty());
+        assert!(a.call(CANCEL, &c, DISABLED).body.is_empty());
+        assert!(a.call(5, &c, DISABLED).body.is_empty());
+        assert_eq!(fs::read(t.0.join("custody.state")).unwrap(), empty);
+        // The supplied original start window is long expired on the actual
+        // host. Local retention does not re-admit or authorize any effect.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        assert!(now > u128::from(original.history.admission.body.dispatch_deadline_ms));
+        let body = original.claim(1, ALIAS_A);
+        assert_eq!(a.call(CLAIM, &body, OK).body, 2u64.to_be_bytes());
+        let retained = fs::read(t.0.join("custody.state")).unwrap();
+        assert_eq!(&retained[83..retained.len() - 72], &body[24..]);
+        assert_eq!(a.call(STATUS, &query, OK).body, 2u64.to_be_bytes());
+        assert!(a
+            .call(START, &encode(&original.history.task).unwrap(), DISABLED)
+            .body
+            .is_empty());
+        assert!(a.call(CANCEL, &c, DISABLED).body.is_empty());
+        assert!(a.call(5, &c, DISABLED).body.is_empty());
+        assert!(a
+            .call(CLAIM, &original.claim(2, ALIAS_A), STALE)
+            .body
+            .is_empty());
+        let mut contradictory = pending_for(
+            &policy,
+            2,
+            ALIAS_A,
+            JOB,
+            INTENT_B,
+            original.history.task.requirement.policy.duration.clone(),
+            mode,
+        );
+        contradictory.history.hold.recovery_commitment = Digest([99; 32]);
+        contradictory.rebind();
+        assert!(contradictory.history.validate().is_ok());
+        assert!(a
+            .call(CLAIM, &contradictory.claim(2, ALIAS_A), CONFLICT)
+            .body
+            .is_empty());
+        let mut unknown = ALIAS_A.to_vec();
+        frame(&mut unknown, &contradictory.history.correlation().unwrap());
+        assert!(a.call(STATUS, &unknown, NOT_FOUND).body.is_empty());
+        assert_eq!(fs::read(t.0.join("custody.state")).unwrap(), retained);
+        let mut b = Client::new(&t.0, &creds, B);
+        assert!(b
+            .call(CLAIM, &claim(2, ALIAS_B, JOB_B, INTENT_B), BUSY)
+            .body
+            .is_empty());
+        // A body with an extra (unauthenticated) control wrapper has no route
+        // to change the retained state or to manufacture any positive proof.
+        let mut extra = original.claim(2, ALIAS_A);
+        frame(&mut extra, &original.history.confirm_request);
+        Client::new(&t.0, &creds, A).call(CLAIM, &extra, INVALID);
+        assert_eq!(fs::read(t.0.join("custody.state")).unwrap(), retained);
+        drop(a);
+        drop(b);
+        shutdown(&t.0, &creds, &mut daemon);
+        let (mut daemon, fresh) = boot_at(&t, false);
+        let mut a = Client::new(&t.0, &fresh, A);
+        assert_eq!(a.call(STATUS, &query, QUARANTINED).body, 3u64.to_be_bytes());
+        let reopened = fs::read(t.0.join("custody.state")).unwrap();
+        assert_eq!(
+            &reopened[51..reopened.len() - 32],
+            &retained[51..retained.len() - 32]
+        );
+        assert!(a.call(CANCEL, &c, DISABLED).body.is_empty());
+        assert_eq!(fs::read(t.0.join("custody.state")).unwrap(), reopened);
+        shutdown(&t.0, &fresh, &mut daemon);
+    }
+}
+
+#[test]
+fn provider_duration_terms_and_continuation_are_exact_not_runtime_authority() {
+    use loxi_core::*;
+    let t = Temp::new();
+    let max = 2 * 3600 * 1000;
+    let duration = DurationAcceptance {
+        max_execution_ms: Some(max),
+        allow_unbounded: false,
+        max_estimate_ms: Some(max),
+        allow_unknown_estimate: false,
+    };
+    let mut policy = provider_for(&DEFAULT_APPS, duration.clone());
+    policy.rules.0[0].continuation = List(vec![ContinuationMode::StopOnAuthorityLoss]);
+    let mut config = config_prefix_for(true, &DEFAULT_APPS, &policy);
+    config.extend([1, 0]);
+    let (mut daemon, creds) = boot(daemon(&t.0), &config);
+    let empty = fs::read(t.0.join("custody.state")).unwrap();
+    for (terms, mode) in [
+        (
+            DurationTerms {
+                estimate_ms: Some(100),
+                max_execution_ms: None,
+            },
+            ContinuationMode::StopOnAuthorityLoss,
+        ),
+        (
+            DurationTerms {
+                estimate_ms: Some(100),
+                max_execution_ms: Some(max + 1),
+            },
+            ContinuationMode::StopOnAuthorityLoss,
+        ),
+        (
+            DurationTerms {
+                estimate_ms: None,
+                max_execution_ms: Some(max),
+            },
+            ContinuationMode::StopOnAuthorityLoss,
+        ),
+        (
+            DurationTerms {
+                estimate_ms: Some(max + 1),
+                max_execution_ms: Some(max),
+            },
+            ContinuationMode::StopOnAuthorityLoss,
+        ),
+        (
+            DurationTerms {
+                estimate_ms: Some(max),
+                max_execution_ms: Some(max),
+            },
+            ContinuationMode::OriginalProcessOnly,
+        ),
+    ] {
+        let f = pending_for(&policy, 1, ALIAS_A, JOB, INTENT, terms, mode);
+        Client::new(&t.0, &creds, A).call(CLAIM, &f.claim(1, ALIAS_A), INVALID);
+        assert_eq!(fs::read(t.0.join("custody.state")).unwrap(), empty);
+    }
+    let f = pending_for(
+        &policy,
+        1,
+        ALIAS_A,
+        JOB,
+        INTENT,
+        DurationTerms {
+            estimate_ms: Some(max),
+            max_execution_ms: Some(max),
+        },
+        ContinuationMode::StopOnAuthorityLoss,
+    );
+    let mut a = Client::new(&t.0, &creds, A);
+    assert_eq!(
+        a.call(CLAIM, &f.claim(1, ALIAS_A), OK).body,
+        2u64.to_be_bytes()
+    );
+    a.call(START, &encode(&f.history.task).unwrap(), DISABLED);
+    shutdown(&t.0, &creds, &mut daemon);
+    // Replacing the locally consented provider policy (even rehashing its
+    // complete base) is not an implicit regrant or a journal migration.
+    let before = fs::read(t.0.join("custody.state")).unwrap();
+    reject_at(&t, &config_for(false, &DEFAULT_APPS, duration));
+    assert_eq!(fs::read(t.0.join("custody.state")).unwrap(), before);
+    config[2] = 2;
+    let (mut daemon, fresh) = boot(self::daemon(&t.0), &config);
+    assert_eq!(Client::new(&t.0, &fresh, A).revision(), 3);
+    shutdown(&t.0, &fresh, &mut daemon);
+}
+
+#[test]
+fn mismatched_original_bindings_fail_before_local_retention() {
+    use loxi_core::*;
+    let t = Temp::new();
+    let (mut daemon, creds) = boot_at(&t, true);
+    let empty = fs::read(t.0.join("custody.state")).unwrap();
+    let policy = provider_for(&DEFAULT_APPS, acceptance());
+    let original = pending_for(
+        &policy,
+        1,
+        ALIAS_A,
+        JOB,
+        INTENT,
+        DurationTerms {
+            estimate_ms: None,
+            max_execution_ms: Some(48 * 3600 * 1000),
+        },
+        ContinuationMode::OriginalProcessOnly,
+    );
+    let mut foreign = original.clone();
+    foreign.history.task.key.owner.kind = OwnerKind::Service;
+    foreign.rebind();
+    assert!(foreign.history.validate().is_ok());
+    Client::new(&t.0, &creds, A).call(CLAIM, &foreign.claim(1, ALIAS_A), DENIED);
+    let mut wrong = original.clone();
+    wrong.history.task.requirement.start_window.expires_ms = 19000;
+    wrong.rebind();
+    assert!(wrong.history.validate().is_ok());
+    Client::new(&t.0, &creds, A).call(CLAIM, &wrong.claim(1, ALIAS_A), INVALID);
+    let mut wrong = original.clone();
+    wrong.history.admission.body.duration.max_execution_ms = None;
+    wrong.rebind();
+    Client::new(&t.0, &creds, A).call(CLAIM, &wrong.claim(1, ALIAS_A), INVALID);
+    let mut wrong = original.clone();
+    let ControlBody::ExecutionAuthorization(auth) = &mut wrong.authorization.message.body else {
+        panic!()
+    };
+    auth.time_limit = None;
+    wrong.history.admission.body.placement.authorization_digest = digest(auth).unwrap();
+    wrong.rebind();
+    Client::new(&t.0, &creds, A).call(CLAIM, &wrong.claim(1, ALIAS_A), INVALID);
+    let mut wrong = original.clone();
+    wrong.history.hold.recovery_commitment = Digest([99; 32]);
+    Client::new(&t.0, &creds, A).call(CLAIM, &wrong.claim(1, ALIAS_A), INVALID);
+    let mut other_policy = policy.clone();
+    other_policy.rules.0[0].duration.max_estimate_ms = Some(100);
+    let wrong = pending_for(
+        &other_policy,
+        1,
+        ALIAS_A,
+        JOB,
+        INTENT,
+        original.history.task.requirement.policy.duration.clone(),
+        ContinuationMode::OriginalProcessOnly,
+    );
+    Client::new(&t.0, &creds, A).call(CLAIM, &wrong.claim(1, ALIAS_A), INVALID);
+    // Earlier local opaque tuples cannot be interpreted as Core preimages.
+    let mut old = 1u64.to_be_bytes().to_vec();
+    old.extend(ALIAS_A);
+    old.extend(JOB);
+    old.extend(INTENT);
+    Client::new(&t.0, &creds, A).call(CLAIM, &old, INVALID);
+    let mut oversized = 1u64.to_be_bytes().to_vec();
+    oversized.extend(ALIAS_A);
+    oversized.extend(u32::MAX.to_be_bytes());
+    Client::new(&t.0, &creds, A).call(CLAIM, &oversized, INVALID);
+    assert_eq!(fs::read(t.0.join("custody.state")).unwrap(), empty);
+    assert_eq!(
+        Client::new(&t.0, &creds, A)
+            .call(CLAIM, &original.claim(1, ALIAS_A), OK)
+            .body,
+        2u64.to_be_bytes()
+    );
+    shutdown(&t.0, &creds, &mut daemon);
+}
+
+#[test]
+fn authorization_bounds_must_be_contained_in_exact_profile() {
+    use loxi_core::*;
+    let t = Temp::new();
+    let mut policy = provider_for(&DEFAULT_APPS, acceptance());
+    policy.rules.0[0].bounds.axes.0[0].min = 250;
+    let mut config = config_prefix_for(true, &DEFAULT_APPS, &policy);
+    config.extend([1, 0]);
+    let (mut daemon, creds) = boot(daemon(&t.0), &config);
+    let empty = fs::read(t.0.join("custody.state")).unwrap();
+    let original = pending_for(
+        &policy,
+        1,
+        ALIAS_A,
+        JOB,
+        INTENT,
+        terms(),
+        ContinuationMode::OriginalProcessOnly,
+    );
+    let mut wrong = original.clone();
+    let ControlBody::ExecutionAuthorization(auth) = &mut wrong.authorization.message.body else {
+        panic!()
+    };
+    auth.bounds.axes.0[0].min = 250;
+    assert!(auth.bounds.within(&policy.rules.0[0].bounds).unwrap());
+    assert!(!auth.bounds.within(&wrong.profile.bounds).unwrap());
+    assert!(auth
+        .bounds
+        .satisfied_by(&wrong.history.admission.body.resources)
+        .unwrap());
+    assert!(wrong
+        .profile
+        .bounds
+        .satisfied_by(&wrong.history.admission.body.resources)
+        .unwrap());
+    wrong.history.admission.body.placement.authorization_digest = digest(auth).unwrap();
+    wrong.rebind();
+    assert!(wrong.history.validate().is_ok());
+    Client::new(&t.0, &creds, A).call(CLAIM, &wrong.claim(1, ALIAS_A), INVALID);
+    let mut a = Client::new(&t.0, &creds, A);
+    assert_eq!(a.revision(), 1);
+    assert_eq!(fs::read(t.0.join("custody.state")).unwrap(), empty);
+    assert_eq!(
+        a.call(CLAIM, &original.claim(1, ALIAS_A), OK).body,
+        2u64.to_be_bytes()
+    );
+    shutdown(&t.0, &creds, &mut daemon);
+}
+
+#[test]
+fn earlier_wire_and_disk_discriminators_fail_closed_without_conversion() {
+    let t = Temp::new();
+    for v in [1u16, 2, 3] {
+        let mut old = config(true);
+        old[..2].copy_from_slice(&v.to_be_bytes());
+        reject_at(&t, &old);
+        assert!(fs::read_dir(&t.0).unwrap().next().is_none());
+    }
+    // Only synthetic artifacts in this private test root. No old journal
+    // is decoded, migrated, erased or converted to a new virgin root.
+    for (name, bytes) in [
+        ("server.lock", &b"LOXI-E2-LOCK-V1"[..]),
+        ("custody.manifest", &b"LXCMAN01-old"[..]),
+        ("custody.state", &b"LXCSTA01-old"[..]),
+    ] {
+        fs::write(t.0.join(name), bytes).unwrap();
+        fs::set_permissions(t.0.join(name), fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    reject_at(&t, &config(false));
+    reject_at(&t, &config(true));
+    assert_eq!(
+        fs::read(t.0.join("server.lock")).unwrap(),
         b"LOXI-E2-LOCK-V1"
     );
+    assert_eq!(
+        fs::read(t.0.join("custody.manifest")).unwrap(),
+        b"LXCMAN01-old"
+    );
+    assert_eq!(
+        fs::read(t.0.join("custody.state")).unwrap(),
+        b"LXCSTA01-old"
+    );
+    assert!(!t.0.join("custody.pending").exists());
 }

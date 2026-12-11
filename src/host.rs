@@ -67,14 +67,13 @@ pub(crate) struct Root {
     pub identity: fs::Metadata,
     pub lock_identity: fs::Metadata,
     lock: File,
-    e2: bool,
 }
 
 impl Root {
-    // mode: None = E1, Some(true) = explicit virgin, Some(false) = existing.
-    fn acquire(directory: &Path, uid: u32, mode: Option<bool>) -> io::Result<Arc<Self>> {
+    // Explicit virgin or open-existing; no execution-disabled legacy root.
+    fn acquire(directory: &Path, uid: u32, virgin: bool) -> io::Result<Arc<Self>> {
         let identity = private_dir(directory, uid)?;
-        if mode == Some(true) && fs::read_dir(directory)?.next().is_some() {
+        if virgin && fs::read_dir(directory)?.next().is_some() {
             return Err(denied());
         }
         let dir = OpenOptions::new()
@@ -90,18 +89,8 @@ impl Root {
             .write(true)
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
-        match mode {
-            None => {
-                options.create(true);
-            }
-            Some(true) => {
-                options.create_new(true);
-            }
-            Some(false) => {}
-        }
-        // E1 must refuse even a partial E2 root, before creating a lock.
-        if mode.is_none() {
-            Self::no_custody(directory)?;
+        if virgin {
+            options.create_new(true);
         }
         let lock = options.open(directory.join("server.lock"))?;
         let lock_identity = lock.metadata()?;
@@ -112,20 +101,16 @@ impl Root {
             identity,
             lock_identity,
             lock,
-            e2: mode.is_some(),
         });
         root.check_file(&root.path.join("server.lock"), &root.lock_identity)?;
         FileExt::try_lock_exclusive(&root.lock)?;
-        if mode == Some(true) {
-            (&root.lock).write_all(b"LOXI-E2-LOCK-V1")?;
+        if virgin {
+            (&root.lock).write_all(b"LOXI-NODE-LOCK")?;
             root.lock.sync_all()?;
             root.dir.sync_all()?;
         }
         root.check()?;
-        if mode.is_none() {
-            Self::no_custody(directory)?;
-        }
-        if mode == Some(true) {
+        if virgin {
             // Virgin is allowed only with our newly created lock, no residuals.
             for entry in fs::read_dir(directory)? {
                 if entry?.file_name() != "server.lock" {
@@ -141,16 +126,6 @@ impl Root {
             Ok(_) => return Err(denied()),
         }
         Ok(root)
-    }
-    fn no_custody(directory: &Path) -> io::Result<()> {
-        for name in [custody::MANIFEST, custody::STATE, custody::PENDING] {
-            match fs::symlink_metadata(directory.join(name)) {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
-                Ok(_) => return Err(denied()),
-            }
-        }
-        Ok(())
     }
     pub fn check_file(&self, path: &Path, m: &fs::Metadata) -> io::Result<()> {
         let current = fs::symlink_metadata(path)?;
@@ -177,7 +152,7 @@ impl Root {
             return Err(denied());
         }
         self.check_file(&self.path.join("server.lock"), &self.lock_identity)?;
-        let expected: &[u8] = if self.e2 { b"LOXI-E2-LOCK-V1" } else { b"" };
+        let expected: &[u8] = b"LOXI-NODE-LOCK";
         let mut buf = [0; 16];
         let n = OsFileExt::read_at(&self.lock, &mut buf, 0)?;
         if n != expected.len()
@@ -287,37 +262,41 @@ fn operation(a: &mut Authority, app: &Id, f: &Frame) -> Code {
     match f.op {
         ipc::START => match loxi_core::decode::<loxi_core::TaskRequest>(&f.body) {
             Ok(task) if loxi_core::encode(&task).is_ok_and(|bytes| bytes == f.body) => {
-                Code::ExecutionDisabled
+                if a.store.owns_task(app, &task) {
+                    Code::ExecutionDisabled
+                } else {
+                    Code::Unauthorized
+                }
             }
             _ => Code::Invalid,
         },
         ipc::STATUS | ipc::CANCEL | ipc::READ_TERMINAL => {
-            if f.body.len() != 16 || f.body == ipc::ZERO {
-                Code::Invalid
-            } else {
-                Code::NotFound
+            // No execution status, cancellation acknowledgement, or terminal
+            // proof can be manufactured from a local exclusion or its absence.
+            match loxi_core::decode::<loxi_core::LeaseCorrelation>(&f.body) {
+                Ok(c) if loxi_core::encode(&c).is_ok_and(|bytes| bytes == f.body) => {
+                    if a.store.owns_correlation(app, &c) {
+                        Code::ExecutionDisabled
+                    } else {
+                        Code::Unauthorized
+                    }
+                }
+                _ => Code::Invalid,
             }
         }
         ipc::REVOKE => match <Id>::try_from(f.body.as_slice()) {
             Ok(id) if id != auth::ADMIN => {
-                if let Some(store) = &mut a.store {
-                    let code = match store.revoke(id) {
-                        Ok(code) => code,
-                        Err(_) => {
-                            a.stopping = true;
-                            return Code::Uncertain;
-                        }
-                    };
-                    if matches!(code, Code::Ok) {
-                        a.revoke(id);
+                let code = match a.store.revoke(id) {
+                    Ok(code) => code,
+                    Err(_) => {
+                        a.stopping = true;
+                        return Code::Uncertain;
                     }
-                    return code;
+                };
+                if matches!(code, Code::Ok) {
+                    a.revoke(id);
                 }
-                if a.revoke(id) {
-                    Code::Ok
-                } else {
-                    Code::NotFound
-                }
+                code
             }
             _ => Code::Invalid,
         },
@@ -362,7 +341,7 @@ fn serve(
     let cap: &[u8; 32] = first.body[16..].try_into().unwrap();
     let (session, generation) = {
         let mut a = authority.lock().map_err(|_| unavailable())?;
-        if a.store.as_mut().is_some_and(|s| s.check().is_err()) {
+        if a.store.check().is_err() {
             a.stopping = true;
             return ipc::reply_version(
                 &mut stream,
@@ -392,9 +371,7 @@ fn serve(
     loop {
         let deadline = Instant::now() + ipc::DEADLINE;
         let f = ipc::read(&mut stream)?;
-        let (code, payload, close) = if f.op == ipc::INVENTORY_READ
-            && version == ipc::INVENTORY_VERSION
-        {
+        let (code, payload, close) = if f.op == ipc::INVENTORY_READ {
             inventory::read(
                 &authority,
                 &sampler,
@@ -418,23 +395,16 @@ fn serve(
                 (Code::Version, vec![], true)
             } else if previous.checked_add(1) != Some(f.request) {
                 (Code::Replay, vec![], true)
-            } else if a.store.as_mut().is_some_and(|s| s.check().is_err()) {
+            } else if a.store.check().is_err() {
                 a.stopping = true;
                 (Code::Uncertain, vec![], true)
             } else {
                 previous = f.request;
                 let (code, payload) = if matches!(f.op, ipc::CUSTODY_INTENT | ipc::CUSTODY_STATUS) {
-                    if !a.permits(&app, f.op) || a.store.is_none() {
-                        (
-                            if version == ipc::VERSION {
-                                Code::Invalid
-                            } else {
-                                Code::Unauthorized
-                            },
-                            vec![],
-                        )
+                    if !a.permits(&app, f.op) {
+                        (Code::Unauthorized, vec![])
                     } else {
-                        match a.store.as_mut().unwrap().operation(app, f.op, &f.body) {
+                        match a.store.operation(app, f.op, &f.body) {
                             Ok(result) => result,
                             Err(_) => {
                                 a.stopping = true;
@@ -468,29 +438,14 @@ pub fn run(directory: &Path) -> io::Result<()> {
     let until = Instant::now() + ipc::DEADLINE;
     let mut v = [0; 2];
     ipc::read_exact(&mut bootstrap, &mut v, until)?;
-    let (root, authority) = match u16::from_be_bytes(v) {
-        ipc::VERSION => {
-            let root = Root::acquire(directory, uid, None)?;
-            let auth = Authority::legacy(&mut bootstrap, uid, until)?;
-            (root, auth)
-        }
-        ipc::CUSTODY_VERSION => {
-            let (virgin, policy) = custody::Policy::bootstrap(&mut bootstrap, until)?;
-            let root = Root::acquire(directory, uid, Some(virgin))?;
-            let store = custody::Store::open(Arc::clone(&root), virgin, policy)?;
-            (root, Authority::durable(uid, store)?)
-        }
-        ipc::INVENTORY_VERSION => {
-            let (virgin, policy) = custody::Policy::bootstrap_prefix(&mut bootstrap, until)?;
-            let overlay = inventory::Overlay::bootstrap(&mut bootstrap, until, &policy)?;
-            let root = Root::acquire(directory, uid, Some(virgin))?;
-            let store = custody::Store::open(Arc::clone(&root), virgin, policy)?;
-            let mut authority = Authority::durable(uid, store)?;
-            authority.inventory = Some(overlay);
-            (root, authority)
-        }
-        _ => return Err(denied()),
-    };
+    if u16::from_be_bytes(v) != ipc::VERSION {
+        return Err(denied());
+    }
+    let (virgin, policy) = custody::Policy::bootstrap_prefix(&mut bootstrap, until)?;
+    let overlay = inventory::Overlay::bootstrap(&mut bootstrap, until, &policy)?;
+    let root = Root::acquire(directory, uid, virgin)?;
+    let store = custody::Store::open(Arc::clone(&root), virgin, policy)?;
+    let authority = Authority::durable(uid, store, overlay)?;
     let endpoint = Endpoint::bind(root)?;
     authority.publish(bootstrap)?;
     let authority = Arc::new(Mutex::new(authority));
@@ -500,7 +455,7 @@ pub fn run(directory: &Path) -> io::Result<()> {
         {
             let a = authority.lock().map_err(|_| unavailable())?;
             if a.stopping {
-                break if a.store.as_ref().is_some_and(custody::Store::poisoned) {
+                break if a.store.poisoned() {
                     Err(unavailable())
                 } else {
                     Ok(())

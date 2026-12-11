@@ -5,7 +5,8 @@ edition = "2021"
 rust-version = "1.88"
 
 [dependencies]
-loxi-core = { git = "https://github.com/loxi-network/loxi-core.git", rev = "9313bd761f96da1b609326ef77dedbc1bc24bbb5" }
+loxi-core = { git = "https://github.com/loxi-network/loxi-core.git", rev = "438486424682d558ef21d7c5b81b175b64a5f6d4" }
+loxi-worker-sdk = { git = "https://github.com/loxi-network/loxi-worker-sdk.git", rev = "3fe9810dcebd066373d7c30b5eb081675816eaab" }
 libc = "=0.2.191"
 getrandom = "=0.2.17"
 subtle = "=2.6.1"

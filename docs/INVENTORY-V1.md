@@ -1,4 +1,4 @@
-# LOXI-74 E5b — authenticated local inventory observation V1
+# Authenticated local inventory observation (E5b / current C6)
 
 Scope: [ADR-0003-B-E5](ADR-0003-B-E5.md). One existing Execution
 Server, macOS pilot; E1/E2 custody and E5a observation meanings remain
@@ -6,12 +6,11 @@ unchanged. No runner, scheduling, offer, remote registration, signed
 inventory, WorkerAnnouncement, or SDK runtime. This is not a reservation
 authority and does not complete LOXI-74 or LOXI-49.
 
-## Boot and compatibility
+## Current bootstrap
 
-Owner chooses bootstrap version explicitly on inherited connected
-Unix stream FD 3, under the existing peer-UID and root checks. For
-version 3, send the complete E2 V2 request shape (version u16 changed
-to 3, remaining mode/policy bytes unchanged) followed by:
+The single current bootstrap on inherited connected Unix stream FD 3
+includes the exact custody configuration and Core ProviderPolicy from
+CUSTODY-V1.md, followed by the mandatory overlay (which may be empty):
 
 * u8 overlay schema = 1, u8 entry count 0..16;
 * each 35-byte entry, in strictly increasing existing app ID order:
@@ -27,34 +26,28 @@ to 3, remaining mode/policy bytes unchanged) followed by:
   only observation correlation metadata. Missing entry denies access.
   Admin zero ID, unknown IDs, duplicates, unsorted entries, extra or
   missing bytes, noncanonical tags and flags are rejected.
-* Owner half-closes write; entire V3 payload is validated before root
+* Owner half-closes write; entire current payload is validated before root
   acquire, provisioning, or socket/capability publication.
 
-The E2 prefix is decoded and canonicalized exactly as before; the
-overlay is immutable for that process, not written into custody files
-or E2 scope bits. Its full SHA-256 digest is internal only, bound under
-the authority lock to the exact E2 manifest digest, current policy,
-authenticated app, process generation and custody revision. No digest
-is returned to applications. A revoked app listed in an overlay is
-ignored for authority purposes: E2 never reissues its credential and
-live checks reject it. A changed overlay requires explicit owner boot
-with a new process generation, never a live regrant. Existing E2
-host/store/atom/alias identity and continuity rules are unchanged.
-
-V3 bootstrap reply is the existing E2 shape with version=3 and only
-live existing apps/admin. V1 and V2 retain their existing strict EOF
-and request formats; V1 rejects E2 roots. Explicit owner V2 boot opens
-the same E2 store without inventory features. No version negotiation,
-fallback, implicit permission or permanent V3 marker. This does not
-prevent a trusted owner deliberately using V2 or a hostile older
-binary; no such antirollback guarantee is claimed.
+The custody prefix and ProviderPolicy are validated and committed as
+described in CUSTODY-V1.md. The overlay is immutable for that process,
+not written into custody files or app scope bits. It grants only
+observation visibility and declares ceilings for display, not actual
+resource enforcement or Core provider eligibility; the base policy
+commitment binds the immutable local app/host/atom policy. Its own
+full SHA-256 digest is bound under the authority lock to the exact
+manifest, current app, generation and custody revision. No digest
+is returned to applications. Revoked apps never receive credentials.
+A changed display overlay requires explicit owner restart, never live
+regrant. One current discriminator; previous bootstrap/frame layouts
+are rejected, no fallback or negotiation.
 
 ## Wire
 
 All integers big endian. Existing length-prefixed frame, peer
 authentication, session, generation, request sequence, limits and
-deadlines apply. V3 opcodes 1..9 retain E2 scopes/semantics; START is
-ExecutionDisabled. InventoryRead opcode 10: empty body, V3 only,
+deadlines apply. Current opcodes 1..9 are defined in IPC-V1.md; START remains
+ExecutionDisabled. InventoryRead opcode 10: empty body,
 owner overlay entry required even if app has all E2 scopes. Admin is
 not implicitly entitled. Error responses carry no inventory payload.
 Wrong version/session/replay/invalid/Unauthorized/Uncertain close the
@@ -75,11 +68,11 @@ arrays. Fixed layout, offsets zero-based:
 | 42 | 8 | local UTC expiry ms (start + 5000) |
 | 50 | 4 | remaining local TTL ms, min of UTC and monotonic at gate |
 | 54 | 1 | requesting app visibility mask |
-| 55 | 16 | E2 host, or all zero when hidden |
-| 71 | 16 | E2 store, or all zero when hidden |
-| 87 | 16 | E2 atom, or all zero when hidden |
-| 103 | 16 | requesting app's own E2 alias, or all zero when hidden |
-| 119 | 1 | aggregate custody: 0 redacted, 1 no intent, 2 held, 3 quarantined |
+| 55 | 16 | declared host, or all zero when hidden |
+| 71 | 16 | declared store, or all zero when hidden |
+| 87 | 16 | conservative atom, or all zero when hidden |
+| 103 | 16 | requesting app's own alias, or all zero when hidden |
+| 119 | 1 | aggregate custody: 0 redacted, 1 no intent, 2 local retained intent, 3 quarantined |
 | 120 | 8 | custody revision, zero if redacted |
 | 128 | 210 | 15 observation rows, 14 bytes each |
 | 338 | 72 | 6 resource declaration rows, 12 bytes each |
@@ -166,43 +159,22 @@ coarse shared activity; no promise of eliminating these side channels
 under cooperative honest-owner threat model. Only aggregate consent
 exposes exact custody revision/hold category; no other app IDs,
 job/intent, credential, overlay digest, path, sensor or raw report.
-Identity consent only reveals own alias and existing shared E2 IDs.
+Identity consent only reveals own alias and existing shared declared IDs.
 Policy is neither independent attestation nor protection against
 malicious owner, arbitrary same-UID access or coherent rollback.
 
 ## Verification
 
-Direct already-installed stable Rust/Cargo 1.88, dedicated copied
-offline cache and initially absent ignored target, single job:
-
-```sh
-B="$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin"
-export PATH="$B:$PATH" RUSTC="$B/rustc" RUSTDOC="$B/rustdoc"
-export CARGO_HOME="$PWD/.local/cargo-home-e5b"
-export CARGO_TARGET_DIR="$PWD/.local/target-e5b"
-export CARGO_NET_OFFLINE=true CARGO_BUILD_JOBS=1
-"$B/cargo" fmt --all -- --check
-"$B/cargo" check --all-targets --offline --locked -j1
-"$B/cargo" test --offline --locked -j1 -- --test-threads=1 --nocapture
-```
-
-New integration tests use actual production daemon and separate
-private-FD client processes, compare CPU/RAM with independent sysctl
-and E5a vm_stat evidence, validate redaction, owner zero/absent/oversize
-limits, no execution, versions, expiry, durable hold/revoke/restart
-and corruption. Test-only daemon harness pauses an actual observer
-collection before native queries, for bounded deterministic race
-and expiry/poison negatives; environment controls absent in production.
-Original E1/E2/E5a tests remain byte-identical. No new dependency,
-download, public fault hook, or fabricated hardware measurement.
-
-Core ResourceInventory requires actual issuer/worker/host/generation,
-exact positive canonical slices; ResourceClaim rejects overlapping
-slices even across kinds. All aliases and kinds continue to share the
-same E2 atom. No compound CPU+RAM claim, ID fabrication, CPU-only
-substitution or signed inventory/announcement is emitted here.
-Future LOXI-72 owns actual authorized registration with real
-issuer/worker/epoch/report/connection and exact digests; LOXI-52
-transport only after consent and current authority. LOXI-69 compound
-profile/claim ADR and E3/E4 execution are still pending. E5b validates
-local read aspects of A1/A2, not reservation aspects or A3/A4.
+See README.md for the current exact pins and one-checkout offline
+validation commands. No cache copying or downloads. Existing real
+daemon/client process tests are adapted to the current scheme and
+preserve observation, privacy/redaction, owner declarations, dual-clock
+freshness, contention, revocation/restart and corruption objectives.
+The private test-only pause remains absent from production. Local
+aggregate custody state and revision are from the same journal, not
+a Core NodeSnapshot or real N projection. No positive reservable
+quantity or signed inventory/announcement is emitted. Core can now
+represent compound pools/axes and duration terms structurally; the
+actual safe mapping, enforceability and registration authorities
+remain LOXI-49/68/74/51/72/52. No physical closure from fixture or
+observation tests.
