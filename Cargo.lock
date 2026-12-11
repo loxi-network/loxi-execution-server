@@ -86,7 +86,7 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 [[package]]
 name = "loxi-core"
 version = "1.0.0"
-source = "git+https://github.com/loxi-network/loxi-core.git?rev=9313bd761f96da1b609326ef77dedbc1bc24bbb5#9313bd761f96da1b609326ef77dedbc1bc24bbb5"
+source = "git+https://github.com/loxi-network/loxi-core.git?rev=438486424682d558ef21d7c5b81b175b64a5f6d4#438486424682d558ef21d7c5b81b175b64a5f6d4"
 dependencies = [
  "sha2",
 ]
@@ -99,8 +99,18 @@ dependencies = [
  "getrandom",
  "libc",
  "loxi-core",
+ "loxi-worker-sdk",
  "sha2",
  "subtle",
+]
+
+[[package]]
+name = "loxi-worker-sdk"
+version = "1.0.0"
+source = "git+https://github.com/loxi-network/loxi-worker-sdk.git?rev=3fe9810dcebd066373d7c30b5eb081675816eaab#3fe9810dcebd066373d7c30b5eb081675816eaab"
+dependencies = [
+ "loxi-core",
+ "sha2",
 ]
 
 [[package]]

@@ -10,7 +10,6 @@ use std::{
 };
 
 pub const READ: u8 = 10;
-pub const C: Id = [15; 16];
 pub const PAYLOAD: usize = 410;
 pub const HEADER: usize = 128;
 pub const LIMITS: usize = 338;
@@ -25,19 +24,12 @@ pub fn row(app: Id, mask: u8, cpu: Option<u64>, ram: Option<u64>) -> Vec<u8> {
     b
 }
 
-pub fn base(virgin: bool, version: u16) -> Vec<u8> {
-    let mut b = config(virgin);
-    b[..2].copy_from_slice(&version.to_be_bytes());
-    b[75] = 3;
-    b.extend(C);
-    b.extend([16; 16]);
-    b.extend([17; 16]);
-    b.push(0x3f);
-    b
+pub fn base(virgin: bool) -> Vec<u8> {
+    config_prefix(virgin, &DEFAULT_APPS, acceptance())
 }
 
-pub fn config3(virgin: bool) -> Vec<u8> {
-    let mut b = base(virgin, 3);
+pub fn inventory_config(virgin: bool) -> Vec<u8> {
+    let mut b = base(virgin);
     b.extend([1, 2]);
     b.extend(row(A, 31, Some(1000), Some(0)));
     b.extend(row(B, 2, None, Some(1 << 50)));

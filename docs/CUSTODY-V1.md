@@ -1,40 +1,149 @@
-# LOXI-67 E2 custody V1 (IPC/bootstrap version 2)
+# Current local custody and original preimages (C6 / LOXI-75)
 
-Approved scope: [ADR-0002](ADR-0002-E2.md). [E1 ADR](ADR-0001-E1.md) remains unchanged. E2 adds physical exclusion to the same local daemon, not task execution, a second service, Grid leases/settlement, SDK invocation state or Coordinator state. Core pin remains 9313bd761f96da1b609326ef77dedbc1bc24bbb5. Worker SDK 11aaf74d3437f41ca42972d66b5d5fbad6a7b5ec is a reference only.
+Historical approved E2 boundary: ADR-0002-E2.md. The sole durable store
+retains conservative cooperative host-wide exclusion. The current Core
+and Worker SDK structural contracts replace the old opaque job/intent
+record. A local intent is **not** a positive Grid/Node admission or
+authenticated physical N ledger. Core G remains Grid-owned; no Node
+claim/report is synthesized from this store. No execution or release.
 
-## Authority and provisioning
+## Authority and configuration
 
-One trusted owner supervisor, one canonical private directory per physical host. The owner positively verifies the host is genuinely virgin/drained before first provisioning. A new root is pre-created mode 0700, must be empty, and the owner supplies stable nonzero opaque 16-byte provisioning ID, store ID, HostId and exclusive atom ID (provisioning != store, host != atom). All configured aliases resolve to this one atom, regardless of owner/app/job. The host and atom IDs are owner declarations, not measured hardware or attestation. Unknown or changed alias is denied. E5 may refine actual measured resource slices only under future reviewed authority retaining overlap and historical exclusion; no resource amount or hardware identity is invented.
+One trusted owner, one canonical private root per host. The owner
+positively verifies a genuinely virgin/drained host before first
+provisioning. Stable nonzero provision/store/host/atom IDs are declared,
+not attested. All aliases share the same conservative host-wide atom;
+no disjointness, capacity, enforceable axes, or physical isolation is
+inferred. No other-root/external-process, malicious same-UID, privileged
+or deliberate rollback guarantee. SHA-256 detects corruption, not
+independent antirollback.
 
-The owner transfers configuration and credentials via inherited connected Unix socketpair FD 3 only. The peer UID and all E1 filesystem and credential checks still apply. No passwords/capabilities in argv/env/files/diagnostics. Bootstrap chooses one version explicitly. V1 is E1 compatibility only: its root has no custody files and an empty lock, with zero custody authority, START disabled. V2 roots reject V1; no fallback. Any surviving custody file or E2 lock marker blocks V1 even if other state is lost. Normal V2 startup is open-existing, never create on absence. V2 create requires an explicitly selected virgin empty root, creates a new lock exclusively and writes/syncs its marker before provisioning. A partially created root is blocked until separately reviewed owner recovery, never automatically repaired. Missing all artifacts cannot be distinguished from virgin by local software; owner must never present a previously provisioned host/root as virgin. The owner must not create a second root or restore old files/snapshots. No independent antirollback anchor exists. Filesystem permissions, exact identities, locks, canonical encoding and SHA-256 detect accidental corruption/observed inconsistency, not a malicious owner or coherent deliberate rollback between restarts. External processes that do not use this authority are not physically isolated. Same-UID arbitrary access, privileged compromise, dishonest provisioning and other roots are outside the guarantee.
+FD3 custody configuration after the current IPC discriminator (all BE):
 
-V2 FD3 request (all integers BE): u16=2, u8 mode (1 explicit virgin; 2 open existing), provision [16], store [16], host [16], atom [16], policy generation u64 nonzero, app count u8 1..16; each entry app [16], owner [16], alias [16], scope mask u8. Apps strictly increasing by ID, nonzero IDs, masks nonzero subset of 0x3f. Each app has exactly one preauthorized alias; different app/alias IDs still overlap. Policy is immutable for this candidate. Supervisor half-closes write; malformed/trailing bytes, mismatch on open or untrusted UID reject. V2 reply same shape as E1 (u16=2, fresh random IPC generation [16], u8 count, sorted pairs app ID [16], distinct random 32-byte capability), admin zero ID, excludes durable-revoked apps. Capabilities and socket are not published before custody validation and restart quarantine commit. Revoke is durable; fresh credentials never revive a revoked app. No dynamic regrant. Credentials do not persist in custody files.
+- mode u8: 1 explicit virgin (root must be empty), 2 exact open-existing;
+- provision [16], store [16], host [16], atom [16], generation u64
+  nonzero; provision != store, host != atom;
+- app count u8 1..16, then strictly increasing nonzero app IDs [16],
+  exact canonical Core Owner (42 bytes: full authority/kind/subject,
+  not a bare owner subject), nonzero alias [16], nonzero scope mask
+  subset 0x3f, 75 bytes per entry;
+- u32 length + exact canonical Core ProviderPolicy (1..65536 bytes);
+- mandatory observation overlay (separate display consent).
 
-## Wire
+ProviderPolicy.host and generation must match the local declared host
+and generation. base_policy_digest is SHA-256 of the exact base bytes
+from provision through the last app scope (excludes mode, discriminator,
+provider frame and display-only overlay). The trusted local bootstrap
+consents to these bytes, not to an authenticated remote provider
+identity. Rules are Core's exact canonical operation/module/profile/
+executor, resources, permissions, guarantees, duration and continuation.
+They do not establish actual eligibility. Immutable base and provider
+bytes are bound into the durable manifest, checked at open-existing.
+Changed policy requires a reviewed decision; no implicit regrant, reset
+or migration. Observation visibility may change on owner restart as
+display consent only, never as execution authorization.
 
-Same length prefix and header as E1 (u32 length excluding prefix, u16 version, opcode u8, correlation u64, session [16]; max 65563). V2 connection must use V2 every frame, AUTH exact E1 shape. Responses use selected server version, opcode OR 0x80, echoed correlation, session and u16 code then typed payload. V1 clients receive Version on V2 and no session. Bounds, absolute I/O deadlines, connection cap, replay rules, role separation and revalidation remain E1. Filesystem transactions are serialized and may take longer than I/O deadlines; a missing reply never authorizes a retry or proves absence. E1 START canonical -> ExecutionDisabled and status/cancel/read-terminal -> NotFound; no tasks or children. V2 additionally permits:
+## Local retention IPC (not Grid confirmation)
 
-| Opcode | Body | Scope / result |
-|---|---|---|
-| 8 CustodyIntent | expected global revision u64, alias [16], job [16], intent [16] | bit 16; Ok + committed revision u64, Stale, Conflict, Busy, Unauthorized, Invalid, Uncertain |
-| 9 CustodyStatus | empty or alias [16], job [16], intent [16] | bit 32; empty -> Ok + current revision u64 only; exact own record -> Ok or Quarantined + revision u64; wrong record -> NotFound; unauthorized alias -> Unauthorized |
-| 6 Revoke | app [16] | admin only; Ok after durable update or already revoked, NotFound if unknown, Uncertain if commit uncertain |
-| 7 Shutdown | empty | admin only; E1 orderly stop; never release |
+CUSTODY_INTENT (opcode 8) body: expected revision u64, own alias [16],
+then nine consecutive frames, each u32 length + current canonical Core
+bytes, total body <=65536:
 
-Owner/app are derived from the authenticated immutable policy, never accepted from request fields. Exact match of owner/app/alias/job/intent is required to see a record; different app with identical owner cannot inspect it. The global revision starts at 1. A request with stale expected revision is rejected; even a fresh revision cannot reuse an intent ID or same owner/job, or acquire a different alias while the host-wide atom is held. Zero job or intent is invalid. CustodyStatus empty reveals only global revision. No release opcode, no admin force-unlock, no process identity supplied by clients. Codes 0..6 unchanged; 8 Stale, 9 Busy, 10 Conflict, 11 Quarantined, 12 Uncertain. Uncertain stops authority, no later authorization; existing connection may close. Status Quarantined carries revision, all other error payloads empty. No secret echo. Invalid, Unauthorized, Version, Replay and Uncertain close connection. V1 rejects custody opcodes.
+1. TaskRequest
+2. SignedOwnerGrant
+3. SignedAdmission
+4. Hold
+5. SignedControl of role5 ConfirmRequest
+6. ProfileIdentity
+7. Manifest
+8. ExecutorDescriptor
+9. SignedControl of role3 ExecutionAuthorization
 
-## Durable layout
+The owner-authorized local custody scope may retain one such original
+pending intent. Local app and alias are derived from the IPC session and
+immutable policy, full Core owner must match. Each frame is strict
+decode/re-encode, bounded; no trailing frames. The existing Worker SDK
+InvocationHistory validates exact original task/grant/admission/hold/
+role5 structural preimages with no confirmation, dispatch, start,
+barrier or settlement. Core ProviderPolicy.bind, effective_guarantees,
+descriptor/profile, authorization/claim and exact digest/time relationships
+validate the local policy-related selection subset at original role5
+issuance, including authorization bounds contained in the exact profile
+bounds. The original dispatch deadline must be within the original
+grant/task/admission and supplied role3/descriptor/guarantee windows.
+The original role5 wrapper expires at or before that deadline; a
+narrower wrapper expiry is not extended to the dispatch deadline at a
+future authorization gate. DurationTerms Some and None are distinct from the start window;
+estimate is not a cap, mode is exact, no clamp/refresh/fallback.
 
-The root holds server.lock (0600, exactly ASCII LOXI-E2-LOCK-V1), custody.manifest, custody.state and transient custody.pending (0600). Root and lock identities retained/validated; root ownership, ancestor ACLs, lock marker, file mode/UID/type, no symlinks/hardlinks, descriptor/path inode identity verified. The lock is held until all clients and endpoint finish; a second process cannot open/create a competing authority on this root. No startup unlink of stale socket. After abnormal exit, owner independently verifies daemon exit then may remove only stale socket; journal remains untouched. Lock identity and root dev/inode are bound into manifest. If device/inode changes across reboot or filesystem migration, refuse service; no automatic remap. Physical exclusivity across distinct roots is not claimed.
+This is not full Admission.bind (no authenticated original G, registry,
+offer/provision/report/observation evidence) and no cryptographic
+verification of supplied wrappers, membership, actual executor
+guarantees or physical mapping is claimed. These are untrusted
+structural preimages retained under local consent only. Even an expired
+original may be retained conservatively; the record can never authorize
+start or release. No current Grid/N or scope authentication is inferred
+from the original timestamps. A future actual Node gate must independently
+authenticate all required preimages/authority and enforce live UTC/mono
+at the actual first-effect edge. No role6/13/14 generation or acceptance,
+opaque permit, positive no-effect/cese, settlement, result or data
+mediation is implemented in this scope.
 
-Single versioned binary codec, max 4096 bytes each file. All BE. Manifest: eight-byte LXCMAN01 magic, immutable policy encoded exactly as bootstrap after mode, root device/inode and lock device/inode (four u64), UID u32, trailing SHA-256 over preceding bytes. Exact expected manifest bytes recomputed from trusted bootstrap + current identities. State: eight-byte LXCSTA01 magic, SHA-256 of full sealed manifest, revision u64, revoked bitset u16 in canonical app order, tag u8 (0 empty, 1 intent/no runner, 2 quarantined); if nonempty, app/owner/alias/job/intent/host/atom IDs (seven [16]), policy generation u64, original daemon OS boot UUID [16], PID u32, UID u32, process start sec/usec u64 each; trailing SHA-256 over preceding bytes. Strict decode/re-encode, exact policy bindings, valid process shape, no trailing fields, checked revision. Boot identity comes from kern.bootsessionuuid; PID/start/UID from proc_pidinfo(PROC_PIDTBSDINFO), exact returned size and PID/UID match; reject missing source. Original daemon identity is not runner identity or proof of cessation. IPC random generation is not the OS boot UUID. No secrets are persisted.
+CAS requires both outer expected revision and original placement
+expected_custody_rev equal current revision. Ok + committed revision u64
+means only local cooperative exclusion was durably retained. Reuse of
+task key, invocation or lease key conflicts; otherwise any existing
+intent (even another domain/fence) is Busy. No second row while held,
+no highwater reset, no release path. This is stricter than a future
+multi-resource physical ledger, and never creates a second G or N.
+CUSTODY_STATUS (opcode 9) empty returns revision only; exact alias [16]
++ length-framed canonical LeaseCorrelation returns Ok or Quarantined
++ revision for the same app and exact retained correlation. Unknown or
+foreign own record returns NotFound/Unauthorized without proof or
+payload. START/control/terminal remain disabled; no status absence,
+timeout, revocation, cancellation, expired deadline, reboot or result
+can supply cese/no-effect or release. No admin force unlock.
 
-One nonterminal intent can ever be admitted in E2. Its ID and owner/job remain permanently occupied even after quarantine; no eviction/reset/reuse. The fixed-size record and u16 revoke mask have bounded space reserved for every supported transition; revision overflow poisons and refuses. A later E3 release implementation must preserve the exact historical intent/owner/job/original process/atoms, immutable terminal tombstone and monotonic revision, retaining non-reusability and enough closure capacity. E2 accepts no terminal tag and cannot manufacture one. It neither signs an ACK nor settles Grid. Proof of cese original requires independent evidence of all relevant execution/descendants and exact correlation, not PID disappearance/reuse, daemon exit, cancel, revoke, timeout, stdout/EOF, restart or reboot. E3 must record real runner identity while start gate is closed and positively verify cessation before making release reachable. E2 cannot provide that proof; its deliberate hold is indefinite.
+## Durable layout and recovery
 
-## Transaction and recovery
+Single bounded format, max Core MAX_FRAME_BYTES + 8192 per file. Root
+has server.lock (0600 marker LOXI-NODE-LOCK), custody.manifest,
+custody.state, transient custody.pending (0600). Earlier discriminators
+reject without reading as current, conversion or erasure. Virgin requires
+empty root and create-new lock; existing requires exact marker/identity
+and files. Missing/ambiguous/pending/corrupt state refuses service.
+No automatic stale socket unlink. Manifest: LXCNMAN1 magic, exact base
+policy and provider frame, root and lock dev/inode (four u64), UID u32,
+SHA-256 of preceding bytes. State: LXCNSTA1 magic, SHA-256 of sealed
+manifest, revision u64, revoked mask u16, tag u8 (0 empty, 1 retained,
+2 quarantined). If nonempty: app [16], alias [16], nine exact canonical
+frames above, original daemon OS boot UUID [16], PID u32, UID u32,
+start sec/usec u64 each. SHA-256 of preceding bytes. Exact canonical
+decode/re-encode and reachable revision/owner/policy checks; retain
+original bytes on every transition. No terminal discriminator or
+migration. OS boot UUID/PID/start of daemon from native sources;
+this is not runner identity or cese evidence.
 
-Under the same mutex as session auth/revoke, validate exact prior state bytes, manifest bytes, file identity and absence of pending before every authorization/mutation. Check expected revision; encode next revision = prior + 1; create pending exclusively/no-follow, write exact bytes, sync file and directory (durable prior intention), check exact previous disk head and file identities, atomic rename pending -> state in same directory, sync directory, read back exact next bytes and inode, recheck manifest/pending. Publish in memory and acknowledge only after readback. Failure or uncertainty poisons authority; no retry/roll-forward/reset or release. No operation has a detached execution permit. Explicit virgin creates manifest then initial state with create-new and sync+readback; incomplete provisioning fails closed. Existing startup validates exact immutable policy/identity and state; if active tag 1, commits tag 2 before socket/credentials. Any residual pending, absent/corrupt/mismatched file, insecure path or ambiguous state prevents service without overwriting evidence. Revocation commits durable revoked bit and quarantines the app's existing intent before ACK, never frees it. Restart retains revocations. If a crash happens before pending creation, the intact prior state is safe because no custody effect/ACK occurred; residual pending blocks service; after rename the retained intent blocks and becomes quarantined on restart. Honest-owner guarantee assumes no deliberate alteration or coherent rollback. sync_all + same-filesystem rename + readback are exercised against process crash on the actual pilot filesystem. No claim of physical power-loss durability, hardware cache flush, independent anchor or remote attestation.
+Single serialization with IPC authorization: validate exact disk head,
+manifest/file/root/lock identities and absence of pending, checked
+revision, create-new/no-follow pending, write bounded bytes, sync file
+and directory, validate previous head, atomic same-directory rename,
+sync directory, exact readback, only then publish memory and ACK.
+Any uncertainty poisons authority. Restart with intact state quarantines
+every retained nonterminal intent before publication, keeps revoked
+apps excluded and original preimages. Revocation serialized and persisted,
+quarantines own retained intent without freeing it. No reset/retry/
+roll-forward/settlement. Genuine process exit is not positive proof
+of execution cessation. Actual process-crash tests do not prove
+physical power-loss durability.
 
-## Verification
+## Scope
 
-Use direct preinstalled stable Rust/Cargo 1.88 binaries and a dedicated offline cache/initially absent target, locked jobs=1; no rustup aliases/sync, no downloads. Original E1 integration tests unchanged. E2 real-process tests launch the actual production daemon and independent client processes via private descriptors. A separate cfg(test) executable runs the same daemon implementation and kills only itself with SIGKILL at transaction boundaries, with private test-only environment controls absent from production. This tests real filesystem/process crash, not simulated power failure. See README. No SDK runtime, task/queue, inference, runner, network or hardware reservation beyond the cooperative custody atom.
+C6 verifies current structural identity, exact preimages, local policy
+and immutable duration/deadline terms, real cooperative custody,
+IPC/restart and observation. LOXI-49/68/74 still require actual
+single Node custody integration, enforceable resource mapping, actual
+supervisor and time/continuity, role6/13/14, one-use gate, positive cese/
+no-effect and exact settlement; LOXI-51/72/52 actual registry/keys/
+freshness/control transport and mediated data/result authority.
+No NodeIntegration implementation is enabled until those facts exist.

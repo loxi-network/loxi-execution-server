@@ -83,9 +83,9 @@ attested and do not establish cross-process time continuity. Use one
 observer in a future authorized host integration, and revalidate at
 effect edges rather than treating a borrowed sample as a durable permit.
 
-Future E5b must introduce explicit current authenticated per-app
-read access, owner policy and E2 identity/custody checks before any
-projection. It must not change E2's atom or clear holds because hardware
+The current inventory overlay introduces explicit authenticated per-app
+read access, owner policy and identity/custody checks before any
+projection. It must not change the atom or clear holds because hardware
 readings or their TTL changed. Core ResourceAmount rejects zero;
 ResourceInventory requires nonempty, canonical exact slices, and
 ResourceClaim rejects overlapping slices. CPU and RAM sharing the one
@@ -96,16 +96,17 @@ registration/transport and LOXI-54 real integration remain pending.
 
 ## Reproduce on the macOS pilot
 
-Use the installed Rust/Cargo stable 1.88 binaries directly, a private
-copy of the already approved offline cache, and an initially absent
-ignored target. No rustup sync, version alias, download, or new dependency.
+Use the installed Rust/Cargo stable 1.88 binaries directly, the approved
+shared offline cache and a bounded ignored target in this checkout.
+No rustup sync, version alias, download, or cache copy.
 
 ```sh
 B="$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin"
 export PATH="$B:$PATH" RUSTC="$B/rustc" RUSTDOC="$B/rustdoc"
-export CARGO_HOME="$PWD/.local/cargo-home-e5a"
-export CARGO_TARGET_DIR="$PWD/.local/target-e5a"
+export CARGO_HOME="$(cd ../loxi-orchestrator-contract/target/c2-contract/cargo-home && pwd)"
+export CARGO_TARGET_DIR="$PWD/target/node-duration"
 export CARGO_NET_OFFLINE=true CARGO_BUILD_JOBS=1
+export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
 "$B/rustc" --version
 "$B/cargo" --version
 "$B/cargo" fmt --all -- --check
@@ -124,8 +125,9 @@ native 5637, vm_stat 5024 after; native free proxy 92356608 bytes.
 The differing free readings are expected for non-atomic samples on a
 running machine; none is a reservation. Fault tests use injected
 readings/clocks only to exercise zero, unknown, inconsistency, overflow,
-expiry and regression, never as hardware evidence. The original
-real-process E1/E2 and SIGKILL harness regressions remain unchanged.
+expiry and regression, never as hardware evidence. The real-process
+E1/E2 and SIGKILL regression objectives are retained under the current
+single protocol.
 
 E5a is not completion of LOXI-74/49, does not validate E4 integration,
 and does not claim remote hardware attestation, independent clock,
