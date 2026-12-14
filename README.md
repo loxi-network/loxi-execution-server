@@ -20,10 +20,10 @@ There are no legacy operational modes or journal conversions.
 
 ## Contract and authority
 
-Core is pinned to `438486424682d558ef21d7c5b81b175b64a5f6d4` (tree
-`15400f9367ad2cc5ec02dd6683c8fbb0e3850e7f`). Worker SDK is pinned to
-`3fe9810dcebd066373d7c30b5eb081675816eaab` (tree
-`195c5586f2e0b2825cc4b7f5a1e7f8cd7e6c8af0`) specifically for the
+Core is pinned to `2a3c70f922e6e23b1352fc591cf28d41969c605f` (tree
+`149b3088908c91c746115c21d6c8be3bf450462c`). Worker SDK is pinned to
+`200b30de6326b3473052541a1fb2769845d1139a` (tree
+`93aecd12e29021c49be1c00b21b3e05c08d0afc5`) specifically for the
 structural `InvocationHistory` validation, not a second store or an
 operating Worker. No production Grid/Architect dependency is needed.
 The local owner config commits the exact base app/host/atom policy into
@@ -56,24 +56,24 @@ only its stale socket.
 
 ## Verification and remaining gates
 
-Use the already installed Rust/Cargo 1.88, exact Git objects and locked
+Use the already installed exact Rust/Cargo 1.100.1 pinned in
+`rust-toolchain.toml`, without changing the global default, exact Git objects and locked
 crates available locally, shared authorized Cargo home, and one bounded
 target in this same checkout. No downloads, worktree or copied cache:
 
 ```sh
-B="$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin"
-export PATH="$B:$PATH" RUSTC="$B/rustc" RUSTDOC="$B/rustdoc"
+rustup run 1.100.1 rustc --version
+rustup run 1.100.1 cargo --version
 export CARGO_HOME="$(cd ../loxi-orchestrator-contract/target/c2-contract/cargo-home && pwd)"
 export CARGO_TARGET_DIR="$PWD/target/node-duration"
 export CARGO_NET_OFFLINE=true CARGO_BUILD_JOBS=1
 export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
-"$B/rustc" --version
-"$B/cargo" fmt --all --check
-"$B/cargo" check --all-targets --offline --locked
-"$B/cargo" test --all-targets --offline --locked -- --test-threads=1
-"$B/cargo" doc --no-deps --offline --locked
-"$B/cargo" test --doc --offline --locked
-"$B/cargo" tree --offline --locked -i loxi-core
+rustup run 1.100.1 cargo fmt --all --check
+rustup run 1.100.1 cargo check --all-targets --offline --locked
+rustup run 1.100.1 cargo test --all-targets --offline --locked -- --test-threads=1
+rustup run 1.100.1 cargo doc --no-deps --offline --locked
+rustup run 1.100.1 cargo test --doc --offline --locked -- --test-threads=1
+rustup run 1.100.1 cargo tree --offline --locked -i loxi-core
 git diff --check
 ```
 

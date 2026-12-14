@@ -96,22 +96,20 @@ registration/transport and LOXI-54 real integration remain pending.
 
 ## Reproduce on the macOS pilot
 
-Use the installed Rust/Cargo stable 1.88 binaries directly, the approved
+Use the installed exact Rust/Cargo 1.100.1 pinned in `rust-toolchain.toml`, the approved
 shared offline cache and a bounded ignored target in this checkout.
-No rustup sync, version alias, download, or cache copy.
+No global default change, toolchain update, download, or cache copy.
 
 ```sh
-B="$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin"
-export PATH="$B:$PATH" RUSTC="$B/rustc" RUSTDOC="$B/rustdoc"
+rustup run 1.100.1 rustc --version
+rustup run 1.100.1 cargo --version
 export CARGO_HOME="$(cd ../loxi-orchestrator-contract/target/c2-contract/cargo-home && pwd)"
 export CARGO_TARGET_DIR="$PWD/target/node-duration"
 export CARGO_NET_OFFLINE=true CARGO_BUILD_JOBS=1
 export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
-"$B/rustc" --version
-"$B/cargo" --version
-"$B/cargo" fmt --all -- --check
-"$B/cargo" check --all-targets --offline --locked -j1
-"$B/cargo" test --offline --locked -j1 -- --test-threads=1 --nocapture
+rustup run 1.100.1 cargo fmt --all -- --check
+rustup run 1.100.1 cargo check --all-targets --offline --locked -j1
+rustup run 1.100.1 cargo test --offline --locked -j1 -- --test-threads=1 --nocapture
 ```
 
 The observation test compares actual native reads with independent
