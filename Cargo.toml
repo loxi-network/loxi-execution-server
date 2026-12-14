@@ -2,11 +2,11 @@
 name = "loxi-execution-server"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.88"
+rust-version = "1.100.1"
 
 [dependencies]
-loxi-core = { git = "https://github.com/loxi-network/loxi-core.git", rev = "438486424682d558ef21d7c5b81b175b64a5f6d4" }
-loxi-worker-sdk = { git = "https://github.com/loxi-network/loxi-worker-sdk.git", rev = "3fe9810dcebd066373d7c30b5eb081675816eaab" }
+loxi-core = { git = "https://github.com/loxi-network/loxi-core.git", rev = "2a3c70f922e6e23b1352fc591cf28d41969c605f" }
+loxi-worker-sdk = { git = "https://github.com/loxi-network/loxi-worker-sdk.git", rev = "200b30de6326b3473052541a1fb2769845d1139a" }
 libc = "=0.2.191"
 getrandom = "=0.2.17"
 subtle = "=2.6.1"
